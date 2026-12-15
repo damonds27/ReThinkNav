@@ -95,7 +95,7 @@ class ReThinkNav():
             "/no_think",
             f"Attached RGB image mapping (same order as images): {image_mapping}. "
             "Prioritize Image 1 (Direction 0, current facing direction) when verifying completion; "
-            "use the other directional images as supporting evidence.\\n/no_think"
+            "use the other directional images as supporting evidence.\n/no_think"
         )
         response = self.llm.gpt_infer(
             COMPLETION_ESTIMATION['system'],
