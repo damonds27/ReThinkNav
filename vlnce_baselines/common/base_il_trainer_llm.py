@@ -528,7 +528,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
 
                     if not detect_flag:
                         nav_logger.info("========== Next Action Prediction ==========")
-                        predictions, thoughts, break_flag, score, pred_vp = navigator.move_to_next_vp(nav_logger, current_step, instruction, actions, landmarks, history_traj, estimation, observation, observe_dict)
+                        predictions, thoughts, break_flag, score, pred_vp = navigator.move_to_next_vp(nav_logger, current_step, instruction, actions, landmarks, history_traj, estimation, observation, observe_dict, viewpoint_images)
                     else:
                         nav_logger.info("========== Next Action Prediction in Loop ==========")
                         valid_viewpoints = set(map(str, observe_dict.keys()))
