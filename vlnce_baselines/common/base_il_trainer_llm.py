@@ -503,7 +503,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 if current_step != 0:
                     nav_logger.info("========== Compute Relative Movements ==========")
                     movements = navigator.compute_relative_movements(nav_logger, position_history)
-                estimation = navigator.estimate_completion(nav_logger, actions, landmarks, history_traj, observation, last_estimation, movements)
+                estimation = navigator.estimate_completion(nav_logger, actions, landmarks, history_traj, observation, last_estimation, movements, viewpoint_images)
                 last_estimation = estimation
 
 
