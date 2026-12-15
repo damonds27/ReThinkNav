@@ -536,7 +536,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                             nav_logger, nav_history, loop_info, position_history, clip_sim, current_episodes[0].episode_id, 
                             current_step, valid_viewpoints
                         )
-                        predictions, thoughts, break_flag, score, pred_vp = navigator.move_to_next_vp_with_loop(nav_logger, current_step, instruction, actions, landmarks, history_traj, match_step_info, current_step_id, estimation, observation, observe_dict)
+                        predictions, thoughts, break_flag, score, pred_vp = navigator.move_to_next_vp_with_loop(nav_logger, current_step, instruction, actions, landmarks, history_traj, match_step_info, current_step_id, estimation, observation, observe_dict, viewpoint_images)
                     
                     position_history[-1]["score"] = score
                     position_history[-1]["pred_vp"] = pred_vp
