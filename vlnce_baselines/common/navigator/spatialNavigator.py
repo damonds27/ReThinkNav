@@ -50,12 +50,26 @@ class ReThinkNav():
     # ===================================
 
 
-    def save_history(self, logger, current_step, next_vp, thought, curr_observe, nav_history):
+    def save_history(self, logger, current_step, next_vp, thought, curr_observe, nav_history, viewpoint_images):
         # ===== get observation summary =====
         direction_id = int(curr_observe.split("Direction Viewpoint")[0].replace("Direction","").strip())
         direction = DIRECTIONS[direction_id]
+        viewpoint_id = str(next_vp)
+        if viewpoint_id not in viewpoint_images:
+            raise ValueError(f"Missing selected viewpoint RGB image: {viewpoint_id}")
+
         print("curr_observe: ", curr_observe)
-        obs_response = self.llm.gpt_infer(OBSERVATION_SUMMARY['system'], OBSERVATION_SUMMARY['user'].format(curr_observe))
+        user_prompt = OBSERVATION_SUMMARY['user'].format(curr_observe)
+        user_prompt = user_prompt.replace(
+            "/no_think",
+            f"Attached RGB image corresponds to selected Viewpoint ID {viewpoint_id} "
+            f"(Direction {direction_id}). Summarize the visible environment in this image.\\n/no_think"
+        )
+        obs_response = self.llm.gpt_infer(
+            OBSERVATION_SUMMARY['system'],
+            user_prompt,
+            images=[viewpoint_images[viewpoint_id]]
+        )
         observation = f"Direction {direction} " + (re.sub(r'<think>.*?</think>', '', obs_response, flags=re.DOTALL).strip() if '<think>' in obs_response else obs_response)
         
         # ===== get thought summary =====
