@@ -1,12 +1,15 @@
 from openai import OpenAI
 import base64
 from io import BytesIO
+import time
 from tenacity import retry, wait_random_exponential, stop_after_attempt
 
 
 
 class llmClient:
     def __init__(self, model_type = '', api_key=None, base_url=None):
+        # Per-request telemetry; populated by gpt_infer().
+        self.request_stats = []
         '''
         Initialize LLM client based on model type and API key.
         
@@ -62,6 +65,22 @@ class llmClient:
         encoded = base64.b64encode(image_bytes).decode("utf-8")
         return f"data:image/jpeg;base64,{encoded}"
 
+    def _record_request_stats(self, response, elapsed_seconds):
+        """Store timing and token usage reported by the OpenAI-compatible API."""
+        usage = getattr(response, "usage", None)
+        prompt_tokens = getattr(usage, "prompt_tokens", None) if usage else None
+        completion_tokens = getattr(usage, "completion_tokens", None) if usage else None
+        total_tokens = getattr(usage, "total_tokens", None) if usage else None
+        if total_tokens is None and prompt_tokens is not None and completion_tokens is not None:
+            total_tokens = prompt_tokens + completion_tokens
+
+        self.request_stats.append({
+            "elapsed_seconds": elapsed_seconds,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+        })
+
     def gpt_infer(self, system_prompt, user_prompt, num_output=1, images=None):
         if images:
             user_content = [{"type": "text", "text": user_prompt}]
@@ -85,12 +104,18 @@ class llmClient:
         }
         
         if num_output == 1:
+            request_started_at = time.perf_counter()
             chat_response = self._completion_with_backoff(**request_params)
+            request_elapsed = time.perf_counter() - request_started_at
+            self._record_request_stats(chat_response, request_elapsed)
             answer = chat_response.choices[0].message.content
             return answer
         else:
             responses = []
             for _ in range(num_output):
+                request_started_at = time.perf_counter()
                 chat_response = self._completion_with_backoff(**request_params)
+                request_elapsed = time.perf_counter() - request_started_at
+                self._record_request_stats(chat_response, request_elapsed)
                 responses.append(chat_response.choices[0].message.content)
             return responses
