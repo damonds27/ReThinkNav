@@ -77,9 +77,31 @@ class ReThinkNav():
         logger.info("History: " + nav_history_str)
         return nav_history_str
 
-    def estimate_completion(self, logger, actions, landmarks, history_traj, observation, last_estimation, movements):
-        # print(COMPLETION_ESTIMATION['user'].format(history_traj, landmarks, observation, actions, last_estimation, movements))
-        response = self.llm.gpt_infer(COMPLETION_ESTIMATION['system'], COMPLETION_ESTIMATION['user'].format(history_traj, landmarks, observation, actions, last_estimation, movements))
+    def estimate_completion(self, logger, actions, landmarks, history_traj, observation, last_estimation, movements, viewpoint_images):
+        candidate_viewpoint_ids = sorted(map(str, viewpoint_images.keys()), key=int)
+        if not candidate_viewpoint_ids:
+            raise ValueError("No candidate RGB images provided for completion estimation.")
+
+        ordered_images = [viewpoint_images[vp_id] for vp_id in candidate_viewpoint_ids]
+        image_mapping = ", ".join(
+            f"Image {idx + 1} -> Viewpoint ID {vp_id}"
+            for idx, vp_id in enumerate(candidate_viewpoint_ids)
+        )
+
+        user_prompt = COMPLETION_ESTIMATION['user'].format(
+            history_traj, landmarks, observation, actions, last_estimation, movements
+        )
+        user_prompt = user_prompt.replace(
+            "/no_think",
+            f"Attached RGB image mapping (same order as images): {image_mapping}. "
+            "Prioritize Image 1 (Direction 0, current facing direction) when verifying completion; "
+            "use the other directional images as supporting evidence.\\n/no_think"
+        )
+        response = self.llm.gpt_infer(
+            COMPLETION_ESTIMATION['system'],
+            user_prompt,
+            images=ordered_images
+        )
 
         clean_response = re.sub(r'<think>.*?</think>', '', response, flags=re.DOTALL).strip() if '<think>' in response else response
         if "Executed Actions" in clean_response:
