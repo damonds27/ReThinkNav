@@ -8,7 +8,6 @@ class ReThinkNav():
     def __init__(self, device, llm_type, api_key):
         self.device = device
         self.llm = llmClient(llm_type, api_key)
-        self.spatial = spatialClient(self.device)
         
     # =====================================
     # ===== Instruction Comprehension =====
@@ -26,16 +25,25 @@ class ReThinkNav():
     # =============================
     # ===== Visual Perception =====
     # =============================
-    def observe_environment(self, logger, current_step, images_list):        
+    def observe_environment(self, logger, current_step, images_list):
         observe_results = []
         observe_dict = {}
-        for direction_idx, direction_image in images_list.items(): 
-            observe_result = self.spatial.observe_view(logger, current_step, direction_idx, direction_image)
-            print("observe_result:", observe_result)
+        viewpoint_images = {}
+
+        for direction_idx, direction_image in images_list.items():
+            direction_id = int(direction_idx)
+            direction_desc = DIRECTION_DESCRIPTIONS[direction_id]
+            observe_result = (
+                f"Direction {direction_id} Direction Viewpoint ID: {direction_id} "
+                f"in Step ID: {current_step} Elevation: Eye Level "
+                f"Direction Description: {direction_desc}"
+            )
             logger.info(observe_result)
-            observe_results.append(observe_result) 
-            observe_dict[direction_idx] = observe_result
-        return observe_results, observe_dict
+            observe_results.append(observe_result)
+            observe_dict[str(direction_id)] = observe_result
+            viewpoint_images[str(direction_id)] = direction_image["rgb"]
+
+        return observe_results, observe_dict, viewpoint_images
     
     # ===================================
     # ===== Progress Estimation =========
@@ -46,7 +54,6 @@ class ReThinkNav():
         # ===== get observation summary =====
         direction_id = int(curr_observe.split("Direction Viewpoint")[0].replace("Direction","").strip())
         direction = DIRECTIONS[direction_id]
-        curr_observe = "Scene Description"+curr_observe.split("Scene Description")[1]
         print("curr_observe: ", curr_observe)
         obs_response = self.llm.gpt_infer(OBSERVATION_SUMMARY['system'], OBSERVATION_SUMMARY['user'].format(curr_observe))
         observation = f"Direction {direction} " + (re.sub(r'<think>.*?</think>', '', obs_response, flags=re.DOTALL).strip() if '<think>' in obs_response else obs_response)
