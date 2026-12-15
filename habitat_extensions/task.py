@@ -169,7 +169,8 @@ class VLNCEDatasetV1(Dataset):
         print("target_episode_ids", target_episode_ids ) 
         # 检查 config 是否指定了 TARGET_EPISODE_IDS（假设 config 有这个字段）
         # target_episode_ids = getattr(config, "TARGET_EPISODE_IDS", None)
-        target_episode_ids = [target_episode_ids]  # 修复类型不一致
+        if target_episode_ids is not None:
+            target_episode_ids = [target_episode_ids]
         print("target_episode_ids", target_episode_ids )
 
         for episode in deserialized["episodes"][:episodes_to_load]:
