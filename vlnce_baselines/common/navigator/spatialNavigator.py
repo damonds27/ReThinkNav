@@ -120,7 +120,7 @@ class ReThinkNav():
                                                    actions, landmarks, history_traj, estimation, observation)
             user_prompt = user_prompt.replace(
                 "/no_think",
-                f"Attached RGB image mapping (same order as images): {image_mapping}\\n/no_think"
+                f"Attached RGB image mapping (same order as images): {image_mapping}\n/no_think"
             )
             batch_responses = self.llm.gpt_infer(
                 NAVIGATOR['system'],
