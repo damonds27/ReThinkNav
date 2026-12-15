@@ -568,7 +568,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     outputs = envs.step(env_actions)                 
                     curr_observe = observe_dict[next_vp]
                     nav_logger.info("========== save history ==========")
-                    nav_history = navigator.save_history(nav_logger, current_step, next_vp, thought, curr_observe, nav_history)
+                    nav_history = navigator.save_history(nav_logger, current_step, next_vp, thought, curr_observe, nav_history, viewpoint_images)
                 
                     observations, _, dones, infos = [list(x) for x in zip(*outputs)]
                     current_step += 1
