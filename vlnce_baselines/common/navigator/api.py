@@ -7,21 +7,11 @@ import os
 from tenacity import retry, wait_random_exponential, stop_after_attempt
 
 import transformers
-from transformers import AutoModelForCausalLM, AutoTokenizer
 import warnings
-from transformers import AutoConfig, AutoModelForCausalLM
-from SpatialBot3B.configuration_bunny_phi import *
-from SpatialBot3B.modeling_bunny_phi import *
-
-AutoConfig.register("bunny-phi", BunnyPhiConfig)
-AutoModelForCausalLM.register(BunnyPhiConfig, BunnyPhiForCausalLM)
 transformers.logging.set_verbosity_error()
 transformers.logging.disable_progress_bar()
 warnings.filterwarnings('ignore')
 from vlnce_baselines.common.navigator.prompts import DIRECTION_DESCRIPTIONS
-from recognize_anything.ram.models import ram
-from recognize_anything.ram import inference_ram
-from recognize_anything.ram import get_transform
 
 
 
@@ -120,6 +110,16 @@ class llmClient:
     
 class spatialClient:
     def __init__(self, device):
+        # Load SpatialBot and RAM dependencies only when spatialClient is used.
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+        from SpatialBot3B.configuration_bunny_phi import BunnyPhiConfig
+        from SpatialBot3B.modeling_bunny_phi import BunnyPhiForCausalLM
+        from recognize_anything.ram.models import ram
+        from recognize_anything.ram import get_transform
+
+        AutoConfig.register("bunny-phi", BunnyPhiConfig)
+        AutoModelForCausalLM.register(BunnyPhiConfig, BunnyPhiForCausalLM)
+
         self.device = device
         self.ram_path = "recognize_anything/pretrained/ram_swin_large_14m.pth"
         self.spatialbot_path = "./SpatialBot3B"
