@@ -1,4 +1,6 @@
 from openai import OpenAI
+import base64
+from io import BytesIO
 import torch
 import numpy as np
 import os
@@ -39,6 +41,12 @@ class llmClient:
                 api_key="not-needed",
                 base_url="http://localhost:11434/v1/"
             )
+        elif model_type == "qwen3.8:27b":
+            self.model = model_type
+            self.client = OpenAI(
+                api_key="not-needed",
+                base_url=base_url or "http://127.0.0.1:11434/v1/"
+            )
         elif model_type == "qwen3-max-preview":
             self.model = model_type
             self.client = OpenAI(
@@ -57,17 +65,43 @@ class llmClient:
     def _completion_with_backoff(self, **kwargs):
         return self.client.chat.completions.create(**kwargs)
 
-    def gpt_infer(self, system_prompt, user_prompt, num_output=1):
+    @staticmethod
+    def _encode_image(image):
+        """Convert a local image (PIL image, bytes, or file path) to a data URL."""
+        if isinstance(image, str) and image.startswith("data:image/"):
+            return image
+        if isinstance(image, bytes):
+            image_bytes = image
+        elif isinstance(image, str):
+            with open(image, "rb") as image_file:
+                image_bytes = image_file.read()
+        else:
+            buffer = BytesIO()
+            image.save(buffer, format="JPEG")
+            image_bytes = buffer.getvalue()
+        encoded = base64.b64encode(image_bytes).decode("utf-8")
+        return f"data:image/jpeg;base64,{encoded}"
+
+    def gpt_infer(self, system_prompt, user_prompt, num_output=1, images=None):
+        if images:
+            user_content = [{"type": "text", "text": user_prompt}]
+            for image in images:
+                user_content.append({
+                    "type": "image_url",
+                    "image_url": {"url": self._encode_image(image)}
+                })
+        else:
+            user_content = user_prompt
+
         messages = [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
+            {"role": "user", "content": user_content}
         ]
-        
+
         request_params = {
             "model": self.model,
             "messages": messages,
             "temperature": 0
-            
         }
         
         if num_output == 1:
