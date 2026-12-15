@@ -480,7 +480,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             nav_logger.info("radius_dict: %s", radius_dict)
             nav_logger.info("distance_dict: %s", distance_dict)
             nav_logger.info("========== Get Observation ==========")
-            observation, observe_dict = navigator.observe_environment(nav_logger, current_step, images_dict)
+            observation, observe_dict, viewpoint_images = navigator.observe_environment(nav_logger, current_step, images_dict)
             nav_logger.info("========== Review History ==========")
             history_traj = navigator.review_history(nav_logger, nav_history) if len(nav_history) > 0 else "Step 0 start position. "
             detect_flag = False
