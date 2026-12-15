@@ -63,7 +63,7 @@ class ReThinkNav():
         user_prompt = user_prompt.replace(
             "/no_think",
             f"Attached RGB image corresponds to selected Viewpoint ID {viewpoint_id} "
-            f"(Direction {direction_id}). Summarize the visible environment in this image.\\n/no_think"
+            f"(Direction {direction_id}). Summarize the visible environment in this image.\n/no_think"
         )
         obs_response = self.llm.gpt_infer(
             OBSERVATION_SUMMARY['system'],
