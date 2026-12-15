@@ -97,17 +97,37 @@ class ReThinkNav():
     # ===================================================
   
 
-    def move_to_next_vp(self, logger, current_step, instruction, actions, landmarks, history_traj, estimation, observation, observe_dict):    
+    def move_to_next_vp(self, logger, current_step, instruction, actions, landmarks, history_traj, estimation, observation, observe_dict, viewpoint_images):
         break_flag = True
-        score_text = ""  
+        score_text = ""
         pred_vp = None
-        valid_viewpoints = set(map(str, observe_dict.keys()))
+        candidate_viewpoint_ids = sorted(map(str, observe_dict.keys()), key=int)
+        valid_viewpoints = set(candidate_viewpoint_ids)
+
+        missing_images = [vp_id for vp_id in candidate_viewpoint_ids if vp_id not in viewpoint_images]
+        if missing_images:
+            raise ValueError(f"Missing candidate RGB images for viewpoint IDs: {missing_images}")
+
+        ordered_images = [viewpoint_images[vp_id] for vp_id in candidate_viewpoint_ids]
+        image_mapping = ", ".join(
+            f"Image {idx + 1} -> Viewpoint ID {vp_id}"
+            for idx, vp_id in enumerate(candidate_viewpoint_ids)
+        )
+
         for i in range(2):
             effective_prediction, thought_list = [], []
-            batch_responses = self.llm.gpt_infer(NAVIGATOR['system'], 
-                                                  NAVIGATOR['user'].format(observe_dict.keys(), current_step, instruction,
-                                                                           actions, landmarks, history_traj, estimation, observation),
-                                                  num_output=3)
+            user_prompt = NAVIGATOR['user'].format(candidate_viewpoint_ids, current_step, instruction,
+                                                   actions, landmarks, history_traj, estimation, observation)
+            user_prompt = user_prompt.replace(
+                "/no_think",
+                f"Attached RGB image mapping (same order as images): {image_mapping}\\n/no_think"
+            )
+            batch_responses = self.llm.gpt_infer(
+                NAVIGATOR['system'],
+                user_prompt,
+                num_output=3,
+                images=ordered_images
+            )
             for decision_reasoning in batch_responses:
                 clean_reasoning = re.sub(r'<think>.*?</think>', '', decision_reasoning, flags=re.DOTALL).strip()
                 if "Prediction:" not in clean_reasoning:
