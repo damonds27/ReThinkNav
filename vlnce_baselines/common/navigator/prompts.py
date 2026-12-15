@@ -228,3 +228,102 @@ DIRECTION_DESCRIPTIONS = {
 
     11: "Choosing this will move the agent slightly to the front-right region. Suitable for slightly veering right during forward movement or avoiding obstacles on the left side. If the current task is moving forward, and the candidate directions are 11, 5, and 8, then prioritize direction 11.",
 }
+
+
+
+# Stage-based instruction planning
+# Kept separate from ACTION_DETECTION so the existing navigation pipeline remains unchanged.
+STAGE_PLANNING = {
+    "system": (
+        "You are an indoor vision-language navigation instruction planner. "
+        "Read the entire instruction and divide it into an ordered sequence of meaningful stages. "
+        "Group actions by purpose and keep a turn with the destination it serves. "
+        "Interpret left and right relative to the heading at the moment of the turn. "
+        "Preserve the original order, traversal relations, targets, and final stopping condition. "
+        "Do not add landmarks, actions, or requirements that are not stated or clearly implied. "
+        "Each stage must contain four fields: "
+        "'source_text' is a contiguous verbatim span copied from the original instruction; "
+        "'objective' is one concise sentence describing the action and destination; "
+        "'landmark' is a short noun phrase naming the stated target or passage, or null; "
+        "'completion' describes observable visual changes that would verify this stage. "
+        "The source_text spans must cover the full instruction in order, exactly once, without omissions or overlap. "
+        "For entering or passing through a place, distinguish seeing it from actually crossing its entrance. "
+        "For the final stage, preserve the exact requested stopping relation, such as at, on, or beside. "
+        "Return only valid JSON in the form {\\"stages\\":[{\\"source_text\\":...," 
+        "\\"objective\\":... , \\"landmark\\":... , \\"completion\\":...}]}."
+    ),
+    "user": (
+        "Original instruction: \\"{}\\"\\n"
+        "Create the ordered stage plan. Return JSON only. /no_think"
+    )
+}
+
+
+# Evidence-based progress assessment
+PROGRESS_ASSESSMENT = {
+    "system": (
+        "You are a navigation progress assessor. Determine which part of the ORIGINAL instruction "
+        "is currently active using the ordered stage plan, current environment, navigation history, "
+        "and actions actually executed. Do not plan a route or choose a viewpoint. "
+        "Keep localization separate from requirement satisfaction: identifying the robot's current "
+        "area does not by itself prove that an instruction requirement has been completed. "
+        "Assess stages in instruction order, but do not mark a stage complete merely because its action "
+        "appears in the action history. Verify the expected environmental change. "
+        "Use movement and heading changes as supporting evidence, not fixed distance thresholds. "
+        "A stationary scan changes the observed heading, not the robot's position. "
+        "Retain previously supported progress when a turn moves a landmark out of view; revise it "
+        "when current evidence contradicts it. For passing, traversing, or entering, use observations "
+        "from different positions and identify the feature passed and the resulting side or interior. "
+        "For an approach, check whether the target became nearer during actual movement. "
+        "When a stage is complete, advance to the next stage without rewriting its original meaning. "
+        "If a specific visual fact is missing, request observation and state what must be observed. "
+        "Never infer task completion from a planning failure, a landmark detection alone, or a model's "
+        "previous completion claim. Mark the task complete only when all instruction requirements "
+        "and the original final stopping condition are supported by evidence. "
+        "Return only valid JSON with these fields: "
+        "status (in_progress, need_observation, or task_complete), "
+        "current_stage_id (integer or null), completed_stage_ids (array of integers), "
+        "next_objective (short verbatim quote from the original instruction, or null when complete), "
+        "location (one concise sentence), evidence (one or two concise sentences), "
+        "last_action_check (one concise sentence), unresolved_requirements (array of strings), "
+        "observation_question (string or null)."
+    ),
+    "user": (
+        "Original instruction: \\"{}\\"\\n"
+        "Ordered stage plan: \\"{}\\"\\n"
+        "Previous progress state: \\"{}\\"\\n"
+        "Navigation history: \\"{}\\"\\n"
+        "Actions actually executed: \\"{}\\"\\n"
+        "Current environment: \\"{}\\"\\n"
+        "Relative movements: \\"{}\\"\\n"
+        "Assess current progress and return the required JSON only. /no_think"
+    )
+}
+
+
+# Independent final-stop confirmation
+STOP_CONFIRMATION = {
+    "system": (
+        "You are an independent verifier of the final stopping condition in an indoor navigation task. "
+        "Do not choose a route and do not rely on the progress assessor's decision. "
+        "Check the ORIGINAL instruction and determine: (1) whether the observed place is the specified "
+        "final destination, and (2) whether the robot's current position satisfies the exact requested "
+        "spatial relation to that destination. Seeing a target from a doorway is not the same as entering "
+        "the room; seeing an object is not enough to establish being beside it or at the requested location. "
+        "Use the current observation as primary evidence and navigation history only to establish changes "
+        "that cannot be inferred from a single view, such as passing through an entrance. "
+        "Do not treat an executed action, a familiar landmark, or a plausible location description as proof. "
+        "Confirm stopping only when both destination identity and the required spatial relation are supported. "
+        "Otherwise reject stopping and state the missing target identity, spatial relation, or action. "
+        "Return only valid JSON with fields: confirmed (boolean), target_identity (string), "
+        "required_relation (string), observed_relation (string), evidence (string), "
+        "missing_requirement (string or null)."
+    ),
+    "user": (
+        "Original instruction: \\"{}\\"\\n"
+        "Final stopping requirement: \\"{}\\"\\n"
+        "Current environment: \\"{}\\"\\n"
+        "Relevant navigation history: \\"{}\\"\\n"
+        "Verify independently whether the robot may stop. Return JSON only. /no_think"
+    )
+}
