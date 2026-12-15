@@ -1,4 +1,5 @@
 import json
+import csv
 import sys
 import os
 import time
@@ -421,6 +422,20 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             actions_cache = {}
         
         navigator = ReThinkNav(self.device,config.LLM, config.API_KEY)
+
+        # Per-step navigation and LLM telemetry.
+        stats_episode_id = envs.current_episodes()[0].episode_id
+        os.makedirs("logs", exist_ok=True)
+        step_stats_path = os.path.join(
+            "logs", f"step_stats_episode_{stats_episode_id}.csv"
+        )
+        with open(step_stats_path, "w", newline="", encoding="utf-8") as stats_file:
+            csv.writer(stats_file).writerow([
+                "episode_id", "step", "step_time_s", "llm_time_s",
+                "llm_request_count", "prompt_tokens", "completion_tokens",
+                "total_tokens"
+            ])
+
         nav_history = []
         
         score = None
@@ -432,6 +447,10 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         min_step_length = 6
         start_episode = envs.current_episodes()[0].episode_id if envs.num_envs > 0 else None
         while envs.num_envs > 0 and len(stats_episodes) < episodes_to_eval:
+            step_started_at = time.perf_counter()
+            step_id_for_stats = current_step
+            step_episode_id_for_stats = envs.current_episodes()[0].episode_id
+            llm_stats_start = len(navigator.llm.request_stats)
             current_episodes = envs.current_episodes()
             positions = []; headings = []
             for ob_i in range(len(current_episodes)): 
@@ -687,6 +706,34 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             except Exception as e:
                 nav_logger.info(f"Error in next action prediction: {e}")
                 current_step -= 1
+            finally:
+                step_requests = navigator.llm.request_stats[llm_stats_start:]
+                prompt_values = [
+                    item["prompt_tokens"] for item in step_requests
+                    if item["prompt_tokens"] is not None
+                ]
+                completion_values = [
+                    item["completion_tokens"] for item in step_requests
+                    if item["completion_tokens"] is not None
+                ]
+                total_values = [
+                    item["total_tokens"] for item in step_requests
+                    if item["total_tokens"] is not None
+                ]
+                llm_time_s = sum(
+                    item["elapsed_seconds"] for item in step_requests
+                )
+                with open(step_stats_path, "a", newline="", encoding="utf-8") as stats_file:
+                    csv.writer(stats_file).writerow([
+                        step_episode_id_for_stats,
+                        step_id_for_stats,
+                        round(time.perf_counter() - step_started_at, 4),
+                        round(llm_time_s, 4),
+                        len(step_requests),
+                        sum(prompt_values) if prompt_values else "",
+                        sum(completion_values) if completion_values else "",
+                        sum(total_values) if total_values else "",
+                    ])
         envs.close()
         if config.use_pbar:
             pbar.close()
