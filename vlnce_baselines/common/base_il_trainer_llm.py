@@ -358,6 +358,27 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         self.policy.eval() 
         self.waypoint_predictor.eval()
         observations = envs.reset()
+        stats_episodes = {}
+        resume_count = int(os.environ.get("RETHINK_RESUME_COUNT", "0"))
+        if resume_count:
+            if self.world_size != 1 or envs.num_envs != 1 or resume_count < 0:
+                raise ValueError("Resume requires one GPU, one environment and a positive count")
+            path = os.path.join(config.RESULTS_DIR, "realtime_stats_rank0.jsonl")
+            with open(path, encoding="utf-8") as stream:
+                records = [json.loads(line) for line in stream if line.strip()]
+            if len(records) != resume_count:
+                raise ValueError(f"Expected {resume_count} records in {path}, got {len(records)}")
+            for record in records:
+                ep = envs.current_episodes()[0].episode_id
+                if str(ep) != str(record["episode_id"]) or ep in stats_episodes:
+                    raise ValueError(f"Resume order mismatch or duplicate at episode {ep}")
+                stats_episodes[ep] = record["metrics"]
+                observations[0] = envs.reset_at(0)[0]
+            next_id = envs.current_episodes()[0].episode_id
+            expected = os.environ.get("RETHINK_EXPECT_NEXT")
+            if next_id in stats_episodes or (expected and str(next_id) != expected):
+                raise ValueError(f"Unexpected next episode {next_id}, expected {expected}")
+            logger.info(f"Restored {resume_count} episodes, continuing at {next_id}")
 
         current_step = 0
         instruction, images_list = self.generate_input(observations[-1], current_step, envs.current_episodes()[0].episode_id)
@@ -373,7 +394,6 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             envs.num_envs, 1, dtype=torch.uint8, device=self.device
         ) 
 
-        stats_episodes = {}
         rgb_frames = [[] for _ in range(envs.num_envs)]
         if len(config.VIDEO_OPTION) > 0:
             os.makedirs(config.VIDEO_DIR, exist_ok=True)
@@ -385,7 +405,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 config.EVAL.EPISODE_COUNT, sum(envs.number_of_episodes)
             )
 
-        pbar = tqdm.tqdm(total=episodes_to_eval) if config.use_pbar else None
+        pbar = tqdm.tqdm(total=episodes_to_eval, initial=len(stats_episodes)) if config.use_pbar else None
         log_str = (
             " [Episodes evaluated: {evaluated}/{total}]"
             " [Time elapsed (s): {time}]"
