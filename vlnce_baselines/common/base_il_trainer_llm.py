@@ -563,10 +563,10 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                         json.dump(position_history, f, indent=2)
 
                     nav_logger.info("========== Thought ==========")
-                    fused_pred_thought = navigator.thought_fusion(nav_logger, predictions, thoughts)
+                    pred_thought = dict(zip(predictions, thoughts))
                     
                     nav_logger.info("========== Test Decision ==========")
-                    next_vp, thought, error_number = navigator.test_decisions(nav_logger, fused_pred_thought, observation, instruction, error_number, observe_dict)
+                    next_vp, thought, error_number = navigator.test_decisions(nav_logger, pred_thought, observation, instruction, error_number, observe_dict)
 
 
 

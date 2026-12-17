@@ -133,10 +133,25 @@ class ReThinkNav():
     # ===================================================
   
 
+    def _predict_viewpoint(self, logger, system_prompt, user_prompt, images, valid_viewpoints):
+        """Use the first valid prediction, retrying once on invalid output."""
+        for attempt in range(2):
+            response = self.llm.gpt_infer(system_prompt, user_prompt, num_output=1, images=images)
+            clean = re.sub(r'<think>.*?</think>', '', response or "", flags=re.DOTALL).strip()
+            logger.info(f"Viewpoint prediction attempt {attempt + 1}: {clean}")
+            reasoning, marker, raw_id = clean.partition("Prediction:")
+            ids = re.findall(r'\d+', raw_id)
+            pred_vp = ids[0] if len(ids) == 1 else None
+            if marker and pred_vp in valid_viewpoints:
+                thought, _, score = reasoning.partition("Score:")
+                return [pred_vp], [thought.strip()], True, score.strip(), pred_vp
+            logger.warning(f"Invalid prediction. Valid options: {valid_viewpoints}")
+
+        fallback_vp = random.choice(list(valid_viewpoints))
+        logger.error(f"All predictions invalid. Fallback to random viewpoint: {fallback_vp}")
+        return [fallback_vp], ["Fallback due to invalid predictions"], False, "", fallback_vp
+
     def move_to_next_vp(self, logger, current_step, instruction, actions, landmarks, history_traj, estimation, observation, observe_dict, viewpoint_images):
-        break_flag = True
-        score_text = ""
-        pred_vp = None
         candidate_viewpoint_ids = sorted(map(str, observe_dict.keys()), key=int)
         valid_viewpoints = set(candidate_viewpoint_ids)
 
@@ -150,70 +165,19 @@ class ReThinkNav():
             for idx, vp_id in enumerate(candidate_viewpoint_ids)
         )
 
-        for i in range(2):
-            effective_prediction, thought_list = [], []
-            user_prompt = NAVIGATOR['user'].format(candidate_viewpoint_ids, current_step, instruction,
-                                                   actions, landmarks, history_traj, estimation, observation)
-            user_prompt = user_prompt.replace(
-                "/no_think",
-                f"Attached RGB image mapping (same order as images): {image_mapping}\n/no_think"
-            )
-            batch_responses = self.llm.gpt_infer(
-                NAVIGATOR['system'],
-                user_prompt,
-                num_output=3,
-                images=ordered_images
-            )
-            for decision_reasoning in batch_responses:
-                clean_reasoning = re.sub(r'<think>.*?</think>', '', decision_reasoning, flags=re.DOTALL).strip()
-                if "Prediction:" not in clean_reasoning:
-                    continue
-                logger.info(f"================retry id {i} in pred_vp==========")
-                logger.info(clean_reasoning)
-                
-                try:
-                    parts = clean_reasoning.split("Prediction:")
-                    if len(parts) < 2:
-                        raise ValueError("No Prediction found in LLM output.")
-
-                    thought_and_score_text = parts[0].strip()
-                    raw_pred_vp = parts[1].strip()
-                    
-                    if "Score:" in thought_and_score_text:
-                        thought_text, score_text = thought_and_score_text.split("Score:", 1)
-                        pred_thought = thought_text.strip()
-                        score_text = score_text.strip()
-                    else:
-                        pred_thought = thought_and_score_text
-                        score_text = ""
-                        
-                    pred_vp = re.sub(r'[^0-9]', '', raw_pred_vp)
-                    if pred_vp and pred_vp in valid_viewpoints:
-                        effective_prediction.append(pred_vp)
-                        thought_list.append(pred_thought)
-                        logger.info(f"Valid prediction: {pred_vp}")
-                        break 
-                    else:
-                        logger.warning(f"Invalid viewpoint: {raw_pred_vp}. Valid options: {valid_viewpoints}")
-                        
-                except Exception as e:
-                    logger.error(f"Error parsing prediction: {e}")
-            
-            if effective_prediction:
-                return effective_prediction, thought_list, break_flag, score_text, pred_vp
-        
-        fallback_vp = random.choice(list(valid_viewpoints))
-        logger.error(f"All predictions invalid. Fallback to random viewpoint: {fallback_vp}")
-        return [fallback_vp], ["Fallback due to invalid predictions"], False, score_text, pred_vp
+        user_prompt = NAVIGATOR['user'].format(candidate_viewpoint_ids, current_step, instruction,
+                                               actions, landmarks, history_traj, estimation, observation)
+        user_prompt = user_prompt.replace(
+            "/no_think",
+            f"Attached RGB image mapping (same order as images): {image_mapping}\n/no_think"
+        )
+        return self._predict_viewpoint(logger, NAVIGATOR['system'], user_prompt, ordered_images, valid_viewpoints)
     
     # ================================================
     # ===== Decision-making under Loop Condition =====
     # ================================================
 
     def move_to_next_vp_with_loop(self, logger, current_step, instruction, actions, landmarks, history_traj, match_step_info, match_step_vp, estimation, observation, observe_dict, viewpoint_images):
-        break_flag = True
-        score_text = ""
-        pred_vp = None
         candidate_viewpoint_ids = sorted(map(str, observe_dict.keys()), key=int)
         valid_viewpoints = set(candidate_viewpoint_ids)
 
@@ -227,66 +191,15 @@ class ReThinkNav():
             for idx, vp_id in enumerate(candidate_viewpoint_ids)
         )
 
-        for i in range(2):
-            effective_prediction, thought_list = [], []
-            user_prompt = NAVIGATOR_LOOP['user'].format(
-                actions, candidate_viewpoint_ids, landmarks, history_traj,
-                match_step_info, match_step_vp, estimation, observation
-            )
-            user_prompt = user_prompt.replace(
-                "/no_think",
-                f"Attached RGB image mapping (same order as images): {image_mapping}\n/no_think"
-            )
-            batch_responses = self.llm.gpt_infer(
-                NAVIGATOR_LOOP['system'],
-                user_prompt,
-                num_output=3,
-                images=ordered_images
-            )
-
-            for decision_reasoning in batch_responses:
-                clean_reasoning = re.sub(r'<think>.*?</think>', '', decision_reasoning, flags=re.DOTALL).strip()
-
-                if "Prediction:" not in clean_reasoning:
-                    continue
-                    
-                logger.info(f"================retry id {i} in pred_vp==========")
-                logger.info(clean_reasoning)
-                
-                try:
-
-                    parts = clean_reasoning.split("Prediction:")
-                    if len(parts) < 2:
-                        raise ValueError("No Prediction found in LLM output.")
-
-                    thought_and_score_text = parts[0].strip()
-                    raw_pred_vp = parts[1].strip()
-
-                    if "Score:" in thought_and_score_text:
-                        thought_text, score_text = thought_and_score_text.split("Score:", 1)
-                        pred_thought = thought_text.strip()
-                        score_text = score_text.strip()
-                    else:
-                        pred_thought = thought_and_score_text
-                        score_text = ""
-                    pred_vp = re.sub(r'[^0-9]', '', raw_pred_vp)
-                    if pred_vp and pred_vp in valid_viewpoints:
-                        effective_prediction.append(pred_vp)
-                        thought_list.append(pred_thought)
-                        logger.info(f"Valid prediction: {pred_vp}")
-                        break 
-                    else:
-                        logger.warning(f"Invalid viewpoint: {raw_pred_vp}. Valid options: {valid_viewpoints}")
-                        
-                except Exception as e:
-                    logger.error(f"Error parsing prediction: {e}")
-
-            if effective_prediction:
-                return effective_prediction, thought_list, break_flag, score_text, pred_vp
-        
-        fallback_vp = random.choice(list(valid_viewpoints))
-        logger.error(f"All predictions invalid. Fallback to random viewpoint: {fallback_vp}")
-        return [fallback_vp], ["Fallback due to invalid predictions"], False, score_text, pred_vp
+        user_prompt = NAVIGATOR_LOOP['user'].format(
+            actions, candidate_viewpoint_ids, landmarks, history_traj,
+            match_step_info, match_step_vp, estimation, observation
+        )
+        user_prompt = user_prompt.replace(
+            "/no_think",
+            f"Attached RGB image mapping (same order as images): {image_mapping}\n/no_think"
+        )
+        return self._predict_viewpoint(logger, NAVIGATOR_LOOP['system'], user_prompt, ordered_images, valid_viewpoints)
     
     # =========================
     # ===== Test Decision =====
