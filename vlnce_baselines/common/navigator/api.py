@@ -102,7 +102,9 @@ class llmClient:
             "messages": messages,
             "temperature": 0
         }
-        
+        if self.model == "qwen3.8:27b":
+            request_params["extra_body"] = {"reasoning_effort": "none"}
+
         if num_output == 1:
             request_started_at = time.perf_counter()
             chat_response = self._completion_with_backoff(**request_params)

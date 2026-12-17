@@ -60,10 +60,9 @@ class ReThinkNav():
 
         print("curr_observe: ", curr_observe)
         user_prompt = OBSERVATION_SUMMARY['user'].format(curr_observe)
-        user_prompt = user_prompt.replace(
-            "/no_think",
-            f"Attached RGB image corresponds to selected Viewpoint ID {viewpoint_id} "
-            f"(Direction {direction_id}). Summarize the visible environment in this image.\n/no_think"
+        user_prompt += (
+            f"\nAttached RGB image corresponds to selected Viewpoint ID {viewpoint_id} "
+            f"(Direction {direction_id}). Summarize the visible environment in this image."
         )
         obs_response = self.llm.gpt_infer(
             OBSERVATION_SUMMARY['system'],
@@ -105,11 +104,10 @@ class ReThinkNav():
         user_prompt = COMPLETION_ESTIMATION['user'].format(
             history_traj, landmarks, observation, actions, last_estimation, movements
         )
-        user_prompt = user_prompt.replace(
-            "/no_think",
-            f"Attached RGB image mapping (same order as images): {image_mapping}. "
+        user_prompt += (
+            f"\nAttached RGB image mapping (same order as images): {image_mapping}. "
             "Prioritize Image 1 (Direction 0, current facing direction) when verifying completion; "
-            "use the other directional images as supporting evidence.\n/no_think"
+            "use the other directional images as supporting evidence."
         )
         response = self.llm.gpt_infer(
             COMPLETION_ESTIMATION['system'],
@@ -167,9 +165,8 @@ class ReThinkNav():
 
         user_prompt = NAVIGATOR['user'].format(candidate_viewpoint_ids, current_step, instruction,
                                                actions, landmarks, history_traj, estimation, observation)
-        user_prompt = user_prompt.replace(
-            "/no_think",
-            f"Attached RGB image mapping (same order as images): {image_mapping}\n/no_think"
+        user_prompt += (
+            f"\nAttached RGB image mapping (same order as images): {image_mapping}"
         )
         return self._predict_viewpoint(logger, NAVIGATOR['system'], user_prompt, ordered_images, valid_viewpoints)
     
@@ -195,9 +192,8 @@ class ReThinkNav():
             actions, candidate_viewpoint_ids, landmarks, history_traj,
             match_step_info, match_step_vp, estimation, observation
         )
-        user_prompt = user_prompt.replace(
-            "/no_think",
-            f"Attached RGB image mapping (same order as images): {image_mapping}\n/no_think"
+        user_prompt += (
+            f"\nAttached RGB image mapping (same order as images): {image_mapping}"
         )
         return self._predict_viewpoint(logger, NAVIGATOR_LOOP['system'], user_prompt, ordered_images, valid_viewpoints)
     

@@ -12,7 +12,7 @@ ACTION_DETECTION = {
         "Use only language found in the instruction or clearly implied by it. "
         "Do not number the actions. Write each as a full sentence on its own line. No commentary or explanation."
     ),
-    "user": 'Please decompose and expand the instruction: "{}"\nActions:\n /no_think'
+    "user": 'Please decompose and expand the instruction: "{}"\nActions:\n'
 }
 
 # Landmarks Extraction
@@ -27,7 +27,7 @@ LANDMARK_DETECTION = {
         "the bedroom on the right (must enter this bedroom to proceed with the instruction)\n"
         "But do not number the actions. Just list each as a full sentence, one per line in this format. No commentary or explanation."
     ),
-    "user": 'Given the following expanded actions:\n{}\n\nLandmarks:\n /no_think'
+    "user": 'Given the following expanded actions:\n{}\n\nLandmarks:\n'
 }
 
 # Directions in Observation
@@ -38,14 +38,14 @@ DIRECTIONS = ["Front, range(left 15 to right 15)", "Font Left, range(left 15 to 
 OBSERVATION_SUMMARY = {
     'system': "You are a trajectory summary expert. Your task is to simplify environment description as short and clear as possible. \
                                             You ONLY need to summarize in a single paragraph.",
-    'user': "Given Environment Description \"{}\", Summarization: /no_think"
+    'user': "Given Environment Description \"{}\", Summarization:"
 }
 
 # Summarize Thought
 THOUGHT_SUMMARY = {
     'system': "You are a trajectory summary expert. Your task is to simplify navigation thought process as short and clear as possible. \
                                             You ONLY need to summarize the what actions you did and what landmarks you passed in \"Thought\" using a single paragraph. Do NOT include Direction information. ",
-    'user': "Given Thought Process \"{}\", Summarization: /no_think"
+    'user': "Given Thought Process \"{}\", Summarization:"
 }
 
 
@@ -91,7 +91,7 @@ COMPLETION_ESTIMATION = {
         "Your response must include:\n"
         "Thought: (your reasoning)\n"
         "Executed Actions: (list of actions completed exactly as in instruction)\n"
-        "Done_or_Not: (\"done\" or \"not\") /no_think"
+        "Done_or_Not: (\"done\" or \"not\")"
     )
 }
 
@@ -125,7 +125,7 @@ NAVIGATOR = {
             Estimation of Executed Actions: {} Current Environment: {} -> Thought: ... Score:.... Prediction: ... \
             Your output after \"Prediction\" must be one of the number in Candidate Viewpoint IDs List without any other words. \
             You must output a \"Score\" line that shows the relevance score (0-10) for each Candidate Viewpoint ID in the format: 'Score: direction_id_1: score_1, direction_id_2: score_2, ...' placed right after \"Thought\" and before \"Prediction\". \
-            Your output after \"Thought\" must be a single paragraph about why you choose this viewpoint id. /no_think"  
+            Your output after \"Thought\" must be a single paragraph about why you choose this viewpoint id."  
 }
 
 # Navigator under Loop Condition
@@ -181,7 +181,7 @@ NAVIGATOR_LOOP = {
         "Your response must include exactly these lines:\n"
         "Thought: (one detailed paragraph explaining your reasoning)\n"
         "Score: direction_id_1: score_1, direction_id_2: score_2, ...\n"
-        "Prediction: (one number from Candidate Viewpoint IDs list)\n /no_think"
+        "Prediction: (one number from Candidate Viewpoint IDs list)\n"
     )
 }
 
@@ -192,14 +192,14 @@ NAVIGATOR_LOOP = {
 THOUGHT_FUSION = {
     'system': "You are a thought fusion expert. Your task is to fuse given thought processes \
                     into one thought. You need to reserve key information related to actions, landmarks, direction changes. You should only answer fused thought without other words.",
-    'user': "Can you help me fuse the thoughts leading to the same movement direction? The thoughts are :{}, Fused thought: /no_think"
+    'user': "Can you help me fuse the thoughts leading to the same movement direction? The thoughts are :{}, Fused thought:"
 }
 # Test Decision
 DECISION_TEST = {
     'system': "You are a decision testing expert. Your task is to evaluate the feasibility of each movement \
                         prediction based on thought process and environment. Then, you will make a final decision about direction viewpoint ID without other words. \
                             The answer should only be a number and within the candidate list.",
-    'user': "The candidate list: {}. Can you help me make a final decision? The Observation: {}, Navigation Instruction: {}, {}, Final Decision: /no_think"
+    'user': "The candidate list: {}. Can you help me make a final decision? The Observation: {}, Navigation Instruction: {}, {}, Final Decision:"
 }
 
 # Direction Descriptions
