@@ -368,20 +368,18 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 records = [json.loads(line) for line in stream if line.strip()]
             if len(records) != resume_count:
                 raise ValueError(f"Expected {resume_count} records in {path}, got {len(records)}")
-            for record in records:
-                ep = envs.current_episodes()[0].episode_id
-                if str(ep) != str(record["episode_id"]) or ep in stats_episodes:
-                    raise ValueError(f"Resume order mismatch or duplicate at episode {ep}")
-                stats_episodes[ep] = record["metrics"]
-                observations[0] = envs.reset_at(0)[0]
-            next_id = envs.current_episodes()[0].episode_id
-            expected = os.environ.get("RETHINK_EXPECT_NEXT")
-            if next_id in stats_episodes or (expected and str(next_id) != expected):
-                raise ValueError(f"Unexpected next episode {next_id}, expected {expected}")
-            logger.info(f"Restored {resume_count} episodes, continuing at {next_id}")
+            restored = {str(r["episode_id"]): r["metrics"] for r in records}
+            if len(restored) != resume_count:
+                raise ValueError("Duplicate episode in resume file")
+        else:
+            restored = {}
+        expected = os.environ.get("RETHINK_EXPECT_NEXT")
+        needs_refresh = False
+        timed_out = set()
+        from openai import APITimeoutError
 
         current_step = 0
-        instruction, images_list = self.generate_input(observations[-1], current_step, envs.current_episodes()[0].episode_id)
+        instruction, images_list = self.generate_input_without_delete(observations[-1], current_step, envs.current_episodes()[0].episode_id)
 
 
         observations = extract_instruction_tokens(
@@ -405,7 +403,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 config.EVAL.EPISODE_COUNT, sum(envs.number_of_episodes)
             )
 
-        pbar = tqdm.tqdm(total=episodes_to_eval, initial=len(stats_episodes)) if config.use_pbar else None
+        pbar = tqdm.tqdm(total=episodes_to_eval, initial=resume_count) if config.use_pbar else None
         log_str = (
             " [Episodes evaluated: {evaluated}/{total}]"
             " [Time elapsed (s): {time}]"
@@ -468,7 +466,24 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         error_number = 0
         min_step_length = 6
         start_episode = envs.current_episodes()[0].episode_id if envs.num_envs > 0 else None
-        while envs.num_envs > 0 and len(stats_episodes) < episodes_to_eval:
+        while envs.num_envs > 0 and len(stats_episodes) + len(timed_out) < episodes_to_eval:
+            ep = envs.current_episodes()[0].episode_id
+            if ep in timed_out or ep in stats_episodes:
+                break
+            if str(ep) in restored:
+                stats_episodes[ep] = restored.pop(str(ep))
+                observations[0] = envs.reset_at(0)[0]
+                current_step = 0
+                needs_refresh = True
+                continue
+            if current_step == 0 and expected and str(ep) != expected:
+                raise ValueError(f"Expected {expected}, got {ep}")
+            expected = None
+            if needs_refresh:
+                needs_refresh = False
+                instruction, images_list = self.generate_input_without_delete(observations[0], 0, ep)
+                prepared = extract_instruction_tokens(deepcopy(observations), self.config.TASK_CONFIG.TASK.INSTRUCTION_SENSOR_UUID)
+                batch = apply_obs_transforms_batch(batch_obs(prepared, self.device), obs_transforms)
             step_started_at = time.perf_counter()
             step_id_for_stats = current_step
             step_episode_id_for_stats = envs.current_episodes()[0].episode_id
@@ -489,110 +504,110 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             agent_state = envs.call_at(0, "get_agent_info", {})
             current_position = agent_state['position']
             current_heading = agent_state['heading']
-            if instruction not in actions_cache.keys():
-                actions = navigator.get_actions(instruction)
-                landmarks = navigator.get_landmarks(actions)
-                actions_cache[instruction] = {"actions": actions, "landmarks": landmarks}
-                with open(actions_cache_path, "w", encoding="utf-8") as f2:
-                    json.dump(actions_cache, f2, indent=2)
-            else:
-                actions = actions_cache[instruction]["actions"]
-                landmarks = actions_cache[instruction]["landmarks"]
-            nav_logger.info("Actions: "+actions)
-            nav_logger.info("Landmarks: " + landmarks)
-            max_step_length = 20
-            nav_logger.info(f"Max step length: {max_step_length}")
-            stop_flag = False
-            nav_logger.info(f"-------------------- Step {current_step} --------------------")
-            with torch.no_grad():
-                cand_rgb, cand_depth, \
-                cand_direction, cand_mask, candidate_lengths, \
-                batch_angles, batch_distances = self.policy.net( 
-                    mode = "waypoint",
-                    waypoint_predictor = self.waypoint_predictor,
-                    observations = batch,
-                    in_train = False,
-                )
-            nav_logger.info("=========== Get WayPointData =========")
-
-            images_dict, radius_dict, distance_dict = self.construct_image_dicts(batch_distances[-1], batch_angles, images_list)
-            nav_logger.info("batch_angles: %s", batch_angles)
-            nav_logger.info("batch_distance: %s", batch_distances)
-            nav_logger.info("radius_dict: %s", radius_dict)
-            nav_logger.info("distance_dict: %s", distance_dict)
-            nav_logger.info("========== Get Observation ==========")
-            observation, observe_dict, viewpoint_images = navigator.observe_environment(nav_logger, current_step, images_dict)
-            nav_logger.info("========== Review History ==========")
-            history_traj = navigator.review_history(nav_logger, nav_history) if len(nav_history) > 0 else "Step 0 start position. "
-            detect_flag = False
-
-            position_file = f"cache_files/{dataset_name}/{current_episodes[0].episode_id}_position.json"
-            os.makedirs(os.path.dirname(position_file), exist_ok=True)
-
-            position_history = [] if current_step == 0 else (
-                json.load(open(position_file)) if os.path.exists(position_file) else []
-            )
-            step_data = {
-                "step": current_step,
-                "position": current_position,
-                "heading": current_heading
-            }
-            position_history.append(step_data)
-            
-            if not stop_flag:
-                nav_logger.info("========== Estimate Completion Progress ==========")
-                if current_step != 0:
-                    nav_logger.info("========== Compute Relative Movements ==========")
-                    movements = navigator.compute_relative_movements(nav_logger, position_history)
-                estimation = navigator.estimate_completion(nav_logger, actions, landmarks, history_traj, observation, last_estimation, movements, viewpoint_images)
-                last_estimation = estimation
-
-
-                with open(position_file, "w") as f:
-                    json.dump(position_history, f, indent=2)
-                
-
-                if self.parse_done_or_not(estimation) and current_step < 6:
-                    min_step_length = 6 if len(actions.splitlines()) <= 4 else 8
-
-
-                if self.parse_done_or_not(estimation) and current_step >= min_step_length:
-                    stop_flag = True
-                    nav_logger.info("Navigation task successfully completed")
-                    
+            try:
+                if instruction not in actions_cache.keys():
+                    actions = navigator.get_actions(instruction)
+                    landmarks = navigator.get_landmarks(actions)
+                    actions_cache[instruction] = {"actions": actions, "landmarks": landmarks}
+                    with open(actions_cache_path, "w", encoding="utf-8") as f2:
+                        json.dump(actions_cache, f2, indent=2)
                 else:
-                    nav_logger.info("========== Detect Loop ==========")
-                    loop_flags, loop_info = navigator.detect_latest_loop_with_heading(nav_logger, position_history)
-                    nav_logger.info(f"loop_info: {loop_info}")
-                    nav_logger.info(f"loop_flags: {loop_flags}")
-                    detect_flag = loop_flags
+                    actions = actions_cache[instruction]["actions"]
+                    landmarks = actions_cache[instruction]["landmarks"]
+                nav_logger.info("Actions: "+actions)
+                nav_logger.info("Landmarks: " + landmarks)
+                max_step_length = 20
+                nav_logger.info(f"Max step length: {max_step_length}")
+                stop_flag = False
+                nav_logger.info(f"-------------------- Step {current_step} --------------------")
+                with torch.no_grad():
+                    cand_rgb, cand_depth, \
+                    cand_direction, cand_mask, candidate_lengths, \
+                    batch_angles, batch_distances = self.policy.net( 
+                        mode = "waypoint",
+                        waypoint_predictor = self.waypoint_predictor,
+                        observations = batch,
+                        in_train = False,
+                    )
+                nav_logger.info("=========== Get WayPointData =========")
 
-                    if not detect_flag:
-                        nav_logger.info("========== Next Action Prediction ==========")
-                        predictions, thoughts, break_flag, score, pred_vp = navigator.move_to_next_vp(nav_logger, current_step, instruction, actions, landmarks, history_traj, estimation, observation, observe_dict, viewpoint_images)
-                    else:
-                        nav_logger.info("========== Next Action Prediction in Loop ==========")
-                        valid_viewpoints = set(map(str, observe_dict.keys()))
-                        match_step_info, match_step_vp, current_step_id, current_step_score = navigator.compare_matched_visual_similarity(
-                            nav_logger, nav_history, loop_info, position_history, clip_sim, current_episodes[0].episode_id, 
-                            current_step, valid_viewpoints
-                        )
-                        predictions, thoughts, break_flag, score, pred_vp = navigator.move_to_next_vp_with_loop(nav_logger, current_step, instruction, actions, landmarks, history_traj, match_step_info, current_step_id, estimation, observation, observe_dict, viewpoint_images)
-                    
-                    position_history[-1]["score"] = score
-                    position_history[-1]["pred_vp"] = pred_vp
+                images_dict, radius_dict, distance_dict = self.construct_image_dicts(batch_distances[-1], batch_angles, images_list)
+                nav_logger.info("batch_angles: %s", batch_angles)
+                nav_logger.info("batch_distance: %s", batch_distances)
+                nav_logger.info("radius_dict: %s", radius_dict)
+                nav_logger.info("distance_dict: %s", distance_dict)
+                nav_logger.info("========== Get Observation ==========")
+                observation, observe_dict, viewpoint_images = navigator.observe_environment(nav_logger, current_step, images_dict)
+                nav_logger.info("========== Review History ==========")
+                history_traj = navigator.review_history(nav_logger, nav_history) if len(nav_history) > 0 else "Step 0 start position. "
+                detect_flag = False
+
+                position_file = f"cache_files/{dataset_name}/{current_episodes[0].episode_id}_position.json"
+                os.makedirs(os.path.dirname(position_file), exist_ok=True)
+
+                position_history = [] if current_step == 0 else (
+                    json.load(open(position_file)) if os.path.exists(position_file) else []
+                )
+                step_data = {
+                    "step": current_step,
+                    "position": current_position,
+                    "heading": current_heading
+                }
+                position_history.append(step_data)
+                
+                if not stop_flag:
+                    nav_logger.info("========== Estimate Completion Progress ==========")
+                    if current_step != 0:
+                        nav_logger.info("========== Compute Relative Movements ==========")
+                        movements = navigator.compute_relative_movements(nav_logger, position_history)
+                    estimation = navigator.estimate_completion(nav_logger, actions, landmarks, history_traj, observation, last_estimation, movements, viewpoint_images)
+                    last_estimation = estimation
+
+
                     with open(position_file, "w") as f:
                         json.dump(position_history, f, indent=2)
-
-                    nav_logger.info("========== Thought ==========")
-                    pred_thought = dict(zip(predictions, thoughts))
                     
-                    nav_logger.info("========== Test Decision ==========")
-                    next_vp, thought, error_number = navigator.test_decisions(nav_logger, pred_thought, observation, instruction, error_number, observe_dict)
+
+                    if self.parse_done_or_not(estimation) and current_step < 6:
+                        min_step_length = 6 if len(actions.splitlines()) <= 4 else 8
+
+
+                    if self.parse_done_or_not(estimation) and current_step >= min_step_length:
+                        stop_flag = True
+                        nav_logger.info("Navigation task successfully completed")
+                        
+                    else:
+                        nav_logger.info("========== Detect Loop ==========")
+                        loop_flags, loop_info = navigator.detect_latest_loop_with_heading(nav_logger, position_history)
+                        nav_logger.info(f"loop_info: {loop_info}")
+                        nav_logger.info(f"loop_flags: {loop_flags}")
+                        detect_flag = loop_flags
+
+                        if not detect_flag:
+                            nav_logger.info("========== Next Action Prediction ==========")
+                            predictions, thoughts, break_flag, score, pred_vp = navigator.move_to_next_vp(nav_logger, current_step, instruction, actions, landmarks, history_traj, estimation, observation, observe_dict, viewpoint_images)
+                        else:
+                            nav_logger.info("========== Next Action Prediction in Loop ==========")
+                            valid_viewpoints = set(map(str, observe_dict.keys()))
+                            match_step_info, match_step_vp, current_step_id, current_step_score = navigator.compare_matched_visual_similarity(
+                                nav_logger, nav_history, loop_info, position_history, clip_sim, current_episodes[0].episode_id, 
+                                current_step, valid_viewpoints
+                            )
+                            predictions, thoughts, break_flag, score, pred_vp = navigator.move_to_next_vp_with_loop(nav_logger, current_step, instruction, actions, landmarks, history_traj, match_step_info, current_step_id, estimation, observation, observe_dict, viewpoint_images)
+                        
+                        position_history[-1]["score"] = score
+                        position_history[-1]["pred_vp"] = pred_vp
+                        with open(position_file, "w") as f:
+                            json.dump(position_history, f, indent=2)
+
+                        nav_logger.info("========== Thought ==========")
+                        pred_thought = dict(zip(predictions, thoughts))
+                        
+                        nav_logger.info("========== Test Decision ==========")
+                        next_vp, thought, error_number = navigator.test_decisions(nav_logger, pred_thought, observation, instruction, error_number, observe_dict)
 
 
 
-            try:
                 if not stop_flag:
                     env_actions = []
 
@@ -725,9 +740,20 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     rgb_frames,
                 )
                 headings = headings.tolist()
-            except Exception as e:
-                nav_logger.info(f"Error in next action prediction: {e}")
-                current_step -= 1
+            except APITimeoutError:
+                if envs.num_envs != 1 or self.world_size != 1:
+                    raise
+                nav_logger.warning(f"Timeout at episode {ep}, step {current_step}; pending retry")
+                with open(os.path.join(config.RESULTS_DIR, "timeouts_rank0.jsonl"), "a") as f:
+                    f.write(json.dumps(dict(episode_id=ep, step=current_step, timestamp=time.time())) + "\n")
+                timed_out.add(ep)
+                if pbar is not None:
+                    pbar.update()
+                current_step, nav_history, last_estimation, movements = 0, [], None, []
+                min_step_length, error_number = 6, 0
+                observations[0] = envs.reset_at(0)[0]
+                needs_refresh = True
+                continue
             finally:
                 step_requests = navigator.llm.request_stats[llm_stats_start:]
                 prompt_values = [
@@ -763,6 +789,9 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             pbar.close()
         if self.world_size > 1:
             distr.barrier()
+        if timed_out or restored:
+            logger.warning(f"Incomplete evaluation: {len(stats_episodes)} completed, pending {timed_out}, unmatched {list(restored)}. Resume from JSONL.")
+            return
         aggregated_stats = {}
         num_episodes = len(stats_episodes)
         for stat_key in next(iter(stats_episodes.values())).keys():
