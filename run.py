@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+from datetime import datetime
 import yaml
 import torch
 import random
@@ -86,7 +87,8 @@ def run_exp(exp_name: str, exp_config: str,
     if os.path.isdir(config.EVAL_CKPT_PATH_DIR):
         config.EVAL_CKPT_PATH_DIR += exp_name
     config.RESULTS_DIR += exp_name
-    config.LOG_FILE = exp_name + '_' + config.LOG_FILE
+    config.RUN_TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    config.LOG_FILE = f"{exp_name}_{config.RUN_TIMESTAMP}_{config.LOG_FILE}"
 
     config.TASK_CONFIG.SEED = 0
 

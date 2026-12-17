@@ -395,9 +395,9 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         log_dir = "./nav_log"
         os.makedirs(log_dir, exist_ok=True) 
 
-        log_file = f"./nav_log/navigator_log_{envs.current_episodes()[0].episode_id}.log"
-
-        if os.path.exists(log_file): os.remove(log_file)
+        stats_episode_id = envs.current_episodes()[0].episode_id
+        run_tag = f"{stats_episode_id}_{config.RUN_TIMESTAMP}"
+        log_file = os.path.join(log_dir, f"navigator_log_{run_tag}.log")
         import logging
         logging.basicConfig(
             format='%(asctime)s - %(filename)s/%(funcName)s[line:%(lineno)d] - %(levelname)s: %(message)s',
@@ -407,7 +407,10 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             filemode="a"
         )
         nav_logger = logging.getLogger("vln_logger")
-        nav_logger.addHandler(logging.FileHandler(filename=log_file))
+        nav_logger.setLevel(os.environ.get("LOGLEVEL", "INFO").upper())
+        nav_handler = logging.FileHandler(log_file, mode="x", encoding="utf-8")
+        nav_handler.setFormatter(logging.Formatter("%(asctime)s | %(message)s"))
+        nav_logger.addHandler(nav_handler)
         
         dataset_name = "R2R"
         if not os.path.exists(f"cache_files/{dataset_name}"):
@@ -424,12 +427,11 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         navigator = ReThinkNav(self.device,config.LLM, config.API_KEY)
 
         # Per-step navigation and LLM telemetry.
-        stats_episode_id = envs.current_episodes()[0].episode_id
         os.makedirs("logs", exist_ok=True)
         step_stats_path = os.path.join(
-            "logs", f"step_stats_episode_{stats_episode_id}.csv"
+            "logs", f"step_stats_episode_{run_tag}.csv"
         )
-        with open(step_stats_path, "w", newline="", encoding="utf-8") as stats_file:
+        with open(step_stats_path, "x", newline="", encoding="utf-8") as stats_file:
             csv.writer(stats_file).writerow([
                 "episode_id", "step", "step_time_s", "llm_time_s",
                 "llm_request_count", "prompt_tokens", "completion_tokens",
@@ -735,6 +737,8 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                         sum(total_values) if total_values else "",
                     ])
         envs.close()
+        nav_logger.removeHandler(nav_handler)
+        nav_handler.close()
         if config.use_pbar:
             pbar.close()
         if self.world_size > 1:
