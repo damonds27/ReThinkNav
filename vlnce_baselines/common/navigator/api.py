@@ -44,9 +44,10 @@ class llmClient:
     def set_model(self, model):
         self.model = model
 
-    @retry(wait=wait_random_exponential(min=1, max=60), stop=stop_after_attempt(6))
+    @retry(wait=wait_random_exponential(min=1, max=2), stop=stop_after_attempt(2), reraise=True)
     def _completion_with_backoff(self, **kwargs):
-        return self.client.chat.completions.create(**kwargs)
+        # Disable SDK retries so Tenacity alone controls the attempt budget.
+        return self.client.with_options(timeout=30.0, max_retries=0).chat.completions.create(**kwargs)
 
     @staticmethod
     def _encode_image(image):
