@@ -12,6 +12,7 @@ class llmClient:
     def __init__(self, model_type = '', api_key=None, base_url=None):
         # Per-request telemetry; populated by gpt_infer().
         self.request_stats = []
+        self.last_request_elapsed_seconds = None
         '''
         Initialize LLM client based on model type and API key.
         
@@ -129,7 +130,10 @@ class llmClient:
 
         if num_output == 1:
             request_started_at = time.perf_counter()
-            chat_response = self._completion_with_backoff(**request_params)
+            try:
+                chat_response = self._completion_with_backoff(**request_params)
+            finally:
+                self.last_request_elapsed_seconds = time.perf_counter() - request_started_at
             request_elapsed = time.perf_counter() - request_started_at
             self._record_request_stats(chat_response, request_elapsed)
             answer = chat_response.choices[0].message.content
@@ -138,7 +142,10 @@ class llmClient:
             responses = []
             for _ in range(num_output):
                 request_started_at = time.perf_counter()
-                chat_response = self._completion_with_backoff(**request_params)
+                try:
+                    chat_response = self._completion_with_backoff(**request_params)
+                finally:
+                    self.last_request_elapsed_seconds = time.perf_counter() - request_started_at
                 request_elapsed = time.perf_counter() - request_started_at
                 self._record_request_stats(chat_response, request_elapsed)
                 responses.append(chat_response.choices[0].message.content)

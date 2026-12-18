@@ -44,6 +44,7 @@ class APIRecoveryTests(unittest.TestCase):
                         client.gpt_infer("system", "user")
                     self.assertEqual(exc.exception.status_code, status)
                     self.assertEqual(len(calls), 2)
+                    self.assertIsNotNone(client.last_request_elapsed_seconds)
                     self.assertTrue(all(req.extensions["timeout"]["read"] == 60.0 for req in calls))
                 finally:
                     client.client.close()

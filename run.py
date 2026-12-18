@@ -57,6 +57,10 @@ def main():
         "--resume-episode-ids", default="",
         help="Comma-separated episode IDs to evaluate in this run; full evaluation targets remain unchanged",
     )
+    parser.add_argument("--timeout-fallback", action="store_true",
+                        help="Use a random valid waypoint after navigation inference timeout")
+    parser.add_argument("--timeout-fallback-seed", type=int, default=0,
+                        help="Independent seed for timeout fallback")
     args = parser.parse_args()
     run_exp(**vars(args))
 
@@ -79,7 +83,8 @@ def modify_config(config_path, output_path, new_target_episode_id):
 def run_exp(exp_name: str, exp_config: str, 
             opts=None, local_rank=None,
             llm: str = None, api_key: str = None, target_episode_ids: int = 181,
-            resume_episode_ids: str = "") -> None:
+            resume_episode_ids: str = "", timeout_fallback: bool = False,
+            timeout_fallback_seed: int = 0) -> None:
     config_path = "habitat_extensions/config/vlnce_task.yaml"        
     output_path = "habitat_extensions/config/vlnce_task.yaml"
     new_target_episode_id = target_episode_ids      
@@ -101,6 +106,8 @@ def run_exp(exp_name: str, exp_config: str,
 
     config.TARGET_EPISODE_IDS = target_episode_ids
     config.RESUME_EPISODE_IDS = resume_episode_ids
+    config.TIMEOUT_FALLBACK = timeout_fallback
+    config.TIMEOUT_FALLBACK_SEED = timeout_fallback_seed
 
 
 
