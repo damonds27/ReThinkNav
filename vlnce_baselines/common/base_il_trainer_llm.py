@@ -1,4 +1,5 @@
 import json
+import re
 import csv
 import sys
 import os
@@ -23,7 +24,7 @@ import tqdm
 from gym import Space
 from habitat import Config, logger, make_dataset
 from vlnce_baselines.common.episode_resume import (
-    load_episode_results, episode_action, valid_metrics, select_episode_ids,
+    load_episode_results, episode_action, valid_metrics, select_episode_ids, completion_status,
 )
 from vlnce_baselines.common.timeout_fallback import episode_rng, choose_waypoint, append_timeout_history
 from habitat_baselines.common.base_il_trainer import BaseILTrainer
@@ -154,7 +155,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         rgb_index = 0
         depth_index = 0
         for key in observations.keys():
-            image_path = f"./image_show/{current_episodes}/{current_step}/"
+            image_path = os.path.join(self.config.ARTIFACT_DIR, "images", str(current_episodes), str(current_step)) + os.sep
             if 'rgb' in key:
                 image_path += f"{key}.jpg"
                 image = Image.fromarray(observations[key], mode="RGB")
@@ -193,7 +194,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         depth_image_dict = {}
         rgb_index = 0
         depth_index = 0
-        episode_dir = f"./image_show/{current_episodes}"
+        episode_dir = os.path.join(self.config.ARTIFACT_DIR, "images", str(current_episodes))
         if current_step == 0 and os.path.exists(episode_dir):
             shutil.rmtree(episode_dir)
             os.makedirs(episode_dir)
@@ -233,22 +234,43 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         return instruction, image_dict
 
 
-    def parse_done_or_not(self, response_text):
-        lines = response_text.strip().splitlines()
-        start_check = False
-        start_keyword  = "Done_or_Not"
-        start_keyword = start_keyword.lower()
-        for line in lines:
-            if not start_check:
-                if start_keyword in line.lower():
-                    start_check = True
-                    if "done" in line:
-                        return True
-            else:
-                if "done" in line:
-                    return True
-        return False
- 
+    def resolve_completion_status(self, navigator, logger, episode_id, step):
+        from openai import APIError, APIConnectionError
+        from vlnce_baselines.common.navigator.prompts import COMPLETION_REFORMAT
+
+        response = navigator.completion_response
+        status, fields, conflict = completion_status(response)
+        event = dict(episode_id=episode_id, step=step, fields=fields,
+                     conflict=conflict, initial_status=status)
+        if conflict:
+            logger.warning("Conflicting completion fields: %s", event)
+        if status != "unknown":
+            return status
+        event["reason"] = "missing_field" if not fields else "unrecognized_last_field"
+        started = time.perf_counter()
+        try:
+            result = navigator.llm.gpt_infer(COMPLETION_REFORMAT["system"],
+                                             COMPLETION_REFORMAT["user"].format(response))
+            status, reformatted_fields, _ = completion_status(result, allow_unknown=True)
+            # Accept one standalone field only, with no surrounding commentary.
+            if len(reformatted_fields) != 1 or not re.fullmatch(
+                    r"\s*Done_or_Not\s*:\s*(?:done|not|unknown)\s*", result or "", re.I):
+                status = "unknown"
+            event.update(reformatted=result, status=status,
+                         usage=navigator.llm.request_stats[-1])
+        except APIError as error:
+            event.update(status="unknown", error_type=type(error).__name__, error=str(error))
+            if not isinstance(error, APIConnectionError) and getattr(error, "status_code", None) not in (502, 503, 504):
+                raise
+            if isinstance(error, APIConnectionError) and navigator.llm.local_service_unavailable():
+                logger.error("Completion reformat failed; local service unavailable: %s", event)
+                raise
+        finally:
+            event.update(elapsed_seconds=time.perf_counter() - started,
+                         attempts=navigator.llm.last_attempt_count)
+            logger.warning("Completion reformat: %s", json.dumps(event, ensure_ascii=False))
+        return event["status"]
+
     def construct_image_dicts(self, batch_distance, batch_angles, image_dict):
         waypoint_distances = {}
         waypoint_radius = {}
@@ -366,7 +388,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         if os.path.exists(results_path):
             with open(results_path, encoding="utf-8") as stream:
                 mixed_results = mixed_results or any(
-                    json.loads(line).get("provenance", {}).get("mode") == "nothink_timeout_fallback"
+                    json.loads(line).get("provenance", {}).get("mode") in ("nothink_timeout_fallback", "think_timeout_fallback")
                     for line in stream if line.strip()
                 )
         resume_count = len(restored)
@@ -436,7 +458,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         )
         start_time = time.time()
 
-        log_dir = "./nav_log"
+        log_dir = os.path.join(config.ARTIFACT_DIR, "nav_log")
         os.makedirs(log_dir, exist_ok=True) 
 
         stats_episode_id = envs.current_episodes()[0].episode_id
@@ -457,10 +479,10 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         nav_logger.addHandler(nav_handler)
         
         dataset_name = "R2R"
-        if not os.path.exists(f"cache_files/{dataset_name}"):
-            os.makedirs(f"cache_files/{dataset_name}")
+        cache_dir = os.path.join(config.ARTIFACT_DIR, "cache", dataset_name)
+        os.makedirs(cache_dir, exist_ok=True)
 
-        actions_cache_path = f"./cache_files/{dataset_name}/actions_cache.json"
+        actions_cache_path = os.path.join(cache_dir, "actions_cache.json")
         if os.path.exists(actions_cache_path):
             with open(actions_cache_path, "w", encoding="utf-8") as file:
                 json.dump({}, file, ensure_ascii=False, indent=2)
@@ -468,12 +490,12 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         else:
             actions_cache = {}
         
-        navigator = ReThinkNav(self.device,config.LLM, config.API_KEY)
+        navigator = ReThinkNav(self.device, config.LLM, config.API_KEY, thinking=config.THINKING)
 
         # Per-step navigation and LLM telemetry.
         os.makedirs("logs", exist_ok=True)
         step_stats_path = os.path.join(
-            "logs", f"step_stats_episode_{run_tag}.csv"
+            config.ARTIFACT_DIR, f"step_stats_episode_{run_tag}.csv"
         )
         with open(step_stats_path, "x", newline="", encoding="utf-8") as stats_file:
             csv.writer(stats_file).writerow([
@@ -528,6 +550,9 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     observations[0] = envs.reset_at(0)[0]
                     needs_refresh = True
                     continue
+                last_estimation, movements, min_step_length = None, [], 6
+                nav_history, error_number = [], 0
+                score, pred_vp = None, None
                 fallback_count = 0
                 history_timeout_count = 0
                 fallback_rng = episode_rng(fallback_seed, ep) if fallback_enabled else None
@@ -605,7 +630,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 history_traj = navigator.review_history(nav_logger, nav_history) if len(nav_history) > 0 else "Step 0 start position. "
                 detect_flag = False
 
-                position_file = f"cache_files/{dataset_name}/{current_episodes[0].episode_id}_position.json"
+                position_file = os.path.join(cache_dir, f"{current_episodes[0].episode_id}_position.json")
                 os.makedirs(os.path.dirname(position_file), exist_ok=True)
 
                 position_history = [] if current_step == 0 else (
@@ -635,11 +660,13 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                             json.dump(position_history, f, indent=2)
                     
 
-                        if self.parse_done_or_not(estimation) and current_step < 6:
+                        api_stage = "completion_reformat"
+                        completion = self.resolve_completion_status(navigator, nav_logger, ep, current_step)
+                        if completion == "done" and current_step < 6:
                             min_step_length = 6 if len(actions.splitlines()) <= 4 else 8
 
 
-                        if self.parse_done_or_not(estimation) and current_step >= min_step_length:
+                        if completion == "done" and current_step >= min_step_length:
                             stop_flag = True
                             nav_logger.info("Navigation task successfully completed")
                         
@@ -822,7 +849,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     }
                     if fallback_enabled:
                         result_record["provenance"] = dict(
-                            mode="nothink_timeout_fallback", fallback_count=fallback_count,
+                            mode="think_timeout_fallback" if config.THINKING else "nothink_timeout_fallback", fallback_count=fallback_count,
                             history_timeout_count=history_timeout_count, seed=fallback_seed,
                             run_timestamp=config.RUN_TIMESTAMP)
                         mixed_results = True
@@ -956,7 +983,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 aggregated_stats[k] = v
 
         split = config.TASK_CONFIG.DATASET.SPLIT
-        result_suffix = "_nothink_timeout_fallback" if mixed_results else ""
+        result_suffix = ("_think_timeout_fallback" if config.THINKING else "_nothink_timeout_fallback") if mixed_results else ""
         fname = os.path.join(
             config.RESULTS_DIR,
             f"stats_ep_ckpt_{split}_r{self.local_rank}_w{self.world_size}{result_suffix}.json",
@@ -976,15 +1003,15 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     with open(results_path, encoding="utf-8") as stream:
                         provenance = [
                             {"episode_id": record["episode_id"],
-                             "source": record.get("provenance", {"mode": "nothink_baseline"})}
+                             "source": record.get("provenance", {"mode": "think_baseline" if config.THINKING else "nothink_baseline"})}
                             for record in (json.loads(line) for line in stream if line.strip())
                         ]
                     metadata_path = os.path.join(config.RESULTS_DIR, f"stats_metadata_{split}{result_suffix}.json")
                     with open(metadata_path, "w", encoding="utf-8") as f:
-                        json.dump({"evaluation": "NoThink + Timeout Fallback",
+                        json.dump({"evaluation": ("Think" if config.THINKING else "NoThink") + " + Timeout Fallback",
                                    "episode_count": len(provenance), "episodes": provenance}, f, indent=2)
 
-            logger.info("Evaluation mode: %s", "NoThink + Timeout Fallback" if mixed_results else "baseline")
+            logger.info("Evaluation mode: %s", (("Think" if config.THINKING else "NoThink") + " + Timeout Fallback") if mixed_results else "baseline")
             logger.info(f"Episodes evaluated: {total}")
             for k, v in aggregated_stats.items():
                 logger.info(f"Average episode {k}: {v:.6f}")

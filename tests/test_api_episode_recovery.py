@@ -1,5 +1,11 @@
 """CPU-only checks for bounded API retries and episode failure policy."""
 import importlib.util
+import ast
+import json
+import logging
+import re
+import time
+from types import SimpleNamespace
 from pathlib import Path
 import unittest
 from unittest.mock import MagicMock, patch
@@ -92,6 +98,68 @@ class APIRecoveryTests(unittest.TestCase):
         self.assertEqual(len(completed), 97)
         self.assertNotEqual(set(completed), targets)
         self.assertEqual(targets - set(completed), {"97", "98", "99"})
+
+    def test_completion_fields_and_real_episode_70(self):
+        log = ROOT / "nav_log/navigator_log_7_20261217_153254_157612.log"
+        if not log.exists():
+            self.skipTest("local Episode 70 navigation log not available")
+        lines = log.read_text().splitlines()
+        status, fields, conflict = resume.completion_status("\n".join(lines[4556:4649]))
+        self.assertEqual(status, "not")
+        self.assertGreaterEqual(len(fields), 2)
+        self.assertTrue(conflict)  # An earlier field has explanatory text.
+        for response, expected in [("Done_or_Not: done\nDone_or_Not: not", "not"),
+                                   ("done_or_not: DONE", "done"),
+                                   ("Done_or_Not: not done", "unknown"),
+                                   ("No field", "unknown")]:
+            self.assertEqual(resume.completion_status(response)[0], expected)
+
+    def test_thinking_request_switch(self):
+        import json
+        for enabled, expected in ((False, "none"), (True, "high")):
+            seen = []
+            def handler(request):
+                seen.append(json.loads(request.content))
+                return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}, request=request)
+            client = api.llmClient("qwen3.8:27b", thinking=enabled)
+            client.client.close()
+            client.client = openai.OpenAI(api_key="test", base_url="http://127.0.0.1:11434/v1/",
+                                         http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+            try:
+                self.assertEqual(client.gpt_infer("system", "user"), "ok")
+                self.assertEqual(seen[0]["reasoning_effort"], expected)
+            finally:
+                client.client.close()
+
+    def test_reformat_success_failure_and_unavailable(self):
+        tree = ast.parse((ROOT / "vlnce_baselines/common/base_il_trainer_llm.py").read_text())
+        function = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "resolve_completion_status")
+        function.body = [n for n in function.body if not (isinstance(n, ast.ImportFrom) and n.module == "vlnce_baselines.common.navigator.prompts")]
+        scope = dict(completion_status=resume.completion_status, COMPLETION_REFORMAT={"system": "s", "user": "{}"},
+                     time=time, json=json, re=re)
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])), "resolver", "exec"), scope)
+        resolve = scope["resolve_completion_status"]
+        llm = SimpleNamespace(gpt_infer=MagicMock(return_value="Done_or_Not: not"),
+                              request_stats=[{"total_tokens": 5}], last_attempt_count=1,
+                              local_service_unavailable=lambda: False)
+        navigator = SimpleNamespace(completion_response="The task is not finished.", llm=llm)
+        logger = MagicMock()
+        self.assertEqual(resolve(None, navigator, logger, 70, 10), "not")
+        self.assertEqual(navigator.completion_response, "The task is not finished.")
+        self.assertEqual(llm.gpt_infer.call_count, 1)
+        llm.gpt_infer.return_value = "Done_or_Not: unknown"
+        self.assertEqual(resolve(None, navigator, logger, 70, 10), "unknown")
+        llm.gpt_infer.return_value = "commentary\nDone_or_Not: done"
+        self.assertEqual(resolve(None, navigator, logger, 70, 10), "unknown")
+        llm.gpt_infer.side_effect = openai.APITimeoutError(request=httpx.Request("POST", "http://localhost"))
+        self.assertEqual(resolve(None, navigator, logger, 70, 10), "unknown")
+        llm.local_service_unavailable = lambda: True
+        with self.assertRaises(openai.APIConnectionError):
+            resolve(None, navigator, logger, 70, 10)
+        llm.gpt_infer.reset_mock(side_effect=True)
+        navigator.completion_response = "Done_or_Not: done\nDone_or_Not: not"
+        self.assertEqual(resolve(None, navigator, logger, 70, 10), "not")
+        llm.gpt_infer.assert_not_called()
 
     def test_subset_validation(self):
         for invalid in ("1,1", "1,", "-1", "4"):

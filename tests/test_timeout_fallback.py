@@ -1,5 +1,6 @@
 """Exercise the trainer's timeout and movement blocks with a fake Habitat worker."""
 import ast
+import re
 import importlib.util
 import json
 import logging
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import httpx
 import numpy as np
-from openai import APITimeoutError
+from openai import APITimeoutError, APIConnectionError
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("timeout_fallback", ROOT / "vlnce_baselines/common/timeout_fallback.py")
@@ -87,8 +88,8 @@ class FakeNavigator:
 
 
 class FakeTrainer:
-    def parse_done_or_not(self, response):
-        return False
+    def resolve_completion_status(self, navigator, logger, episode_id, step):
+        return "not"
 
     def generate_input(self, obs, step, episode_id):
         return "instruction", {}
@@ -125,6 +126,29 @@ class TimeoutFallbackTests(unittest.TestCase):
         llm.local_service_unavailable = lambda: True
         self.assertFalse(scope["make_guard"](navigator)())
 
+    def test_new_episode_resets_only_episode_state(self):
+        tree = ast.parse((ROOT / "vlnce_baselines/common/base_il_trainer_llm.py").read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.If) and ast.dump(node.test) == ast.dump(ast.parse("current_step == 0", mode="eval").body):
+                assignments = [item for item in node.body if isinstance(item, ast.Assign)]
+                if len(assignments) >= 5 and any(any(isinstance(n, ast.Name) and n.id == "last_estimation" for n in ast.walk(item)) for item in assignments):
+                    break
+        else:
+            self.fail("episode initialization not found")
+        assignments = [item for item in assignments if not any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "episode_action"
+            for n in ast.walk(item))]
+        code = compile(ast.fix_missing_locations(ast.Module(body=assignments, type_ignores=[])), "episode-reset", "exec")
+        ns = dict(last_estimation="old", movements=["old"], min_step_length=8,
+                  nav_history=["old"], error_number=2, score=1, pred_vp="1",
+                  fallback_count=4, history_timeout_count=3, fallback_rng=None,
+                  fallback_seed=4, ep=181, fallback_enabled=False, episode_rng=fallback.episode_rng,
+                  recovery_streak=2)
+        exec(code, ns)
+        self.assertEqual((ns["last_estimation"], ns["movements"], ns["min_step_length"]), (None, [], 6))
+        self.assertEqual((ns["nav_history"], ns["error_number"], ns["fallback_count"]), ([], 0, 0))
+        self.assertEqual(ns["recovery_streak"], 2)
+
     def test_seed_isolated_and_empty_candidates(self):
         state = random.getstate()
         a = fallback.episode_rng(12, 181)
@@ -150,7 +174,7 @@ class TimeoutFallbackTests(unittest.TestCase):
                 navigator = FakeNavigator(stage)
                 events = []
                 ns = dict(
-                    stop_flag=False, nav_logger=logging.getLogger("fallback-test"),
+                    stop_flag=False, ep=181, nav_logger=logging.getLogger("fallback-test"),
                     current_step=19, movements=[], navigator=navigator,
                     position_history=[{"step": 19, "position": [0, 0, 0], "heading": 0}],
                     actions="actions", landmarks="landmarks", history_traj="history", observation="obs", instruction="instruction",

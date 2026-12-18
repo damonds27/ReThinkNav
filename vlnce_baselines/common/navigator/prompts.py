@@ -228,3 +228,16 @@ DIRECTION_DESCRIPTIONS = {
 
     11: "Choosing this will move the agent slightly to the front-right region. Suitable for slightly veering right during forward movement or avoiding obstacles on the left side. If the current task is moving forward, and the candidate directions are 11, 5, and 8, then prioritize direction 11.",
 }
+
+
+COMPLETION_REFORMAT = {
+    "system": (
+        "You are a response formatting assistant. Extract the completion status expressed "
+        "in the prior navigation assessment. Do not reassess the task, infer missing visual "
+        "evidence, or invent a conclusion. Return exactly one line: Done_or_Not: done, "
+        "Done_or_Not: not, or Done_or_Not: unknown. Use done only for a clearly completed "
+        "task, not for a clearly incomplete task, and unknown if absent or ambiguous. "
+        "Do not include explanations or any other text."
+    ),
+    "user": "Extract the completion status from the prior assessment below.\n\n<prior_assessment>\n{}\n</prior_assessment>",
+}

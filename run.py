@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import os
 from datetime import datetime
-import yaml
 import torch
 import random
 import argparse
@@ -61,45 +60,36 @@ def main():
                         help="Use a random valid waypoint after navigation inference timeout")
     parser.add_argument("--timeout-fallback-seed", type=int, default=0,
                         help="Independent seed for timeout fallback")
+    parser.add_argument("--thinking", action="store_true", help="Enable model reasoning")
     args = parser.parse_args()
     run_exp(**vars(args))
 
 
 
 
-def modify_config(config_path, output_path, new_target_episode_id):
-    with open(config_path, 'r') as f:
-        config = yaml.safe_load(f)
-
-    if 'DATASET' in config and 'TARGET_EPISODE_IDS' in config['DATASET']:
-        config['DATASET']['TARGET_EPISODE_IDS'] = new_target_episode_id
-        print(f"TARGET_EPISODE_IDS is {new_target_episode_id}")
-    else:
-        print("Can Not Find DATASET.TARGET_EPISODE_IDS")
-
-    with open(output_path, 'w') as f:
-        yaml.dump(config, f, sort_keys=False)
-    
 def run_exp(exp_name: str, exp_config: str, 
             opts=None, local_rank=None,
             llm: str = None, api_key: str = None, target_episode_ids: int = 181,
             resume_episode_ids: str = "", timeout_fallback: bool = False,
-            timeout_fallback_seed: int = 0) -> None:
-    config_path = "habitat_extensions/config/vlnce_task.yaml"        
-    output_path = "habitat_extensions/config/vlnce_task.yaml"
-    new_target_episode_id = target_episode_ids      
-    modify_config(config_path, output_path, new_target_episode_id)
-    
+            timeout_fallback_seed: int = 0, thinking: bool = False) -> None:
     config = get_config(exp_config, opts)
     config.defrost()
 
     config.CHECKPOINT_FOLDER += exp_name
     if os.path.isdir(config.EVAL_CKPT_PATH_DIR):
         config.EVAL_CKPT_PATH_DIR += exp_name
+    if not exp_name or exp_name in (".", "..") or os.path.basename(exp_name) != exp_name:
+        raise ValueError("Experiment name must be a single directory name")
     config.RESULTS_DIR += exp_name
     config.RUN_TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     config.LOG_FILE = f"{exp_name}_{config.RUN_TIMESTAMP}_{config.LOG_FILE}"
 
+    config.TASK_CONFIG.DATASET.TARGET_EPISODE_IDS = target_episode_ids
+    config.EXPERIMENT_NAME = exp_name
+    config.ARTIFACT_DIR = os.path.join("logs", "experiment_artifacts", exp_name, config.RUN_TIMESTAMP)
+    config.VIDEO_DIR = os.path.join(config.ARTIFACT_DIR, "videos")
+    config.TENSORBOARD_DIR = os.path.join(config.ARTIFACT_DIR, "tensorboard")
+    config.THINKING = thinking
     config.TASK_CONFIG.SEED = 0
 
     config.local_rank = local_rank

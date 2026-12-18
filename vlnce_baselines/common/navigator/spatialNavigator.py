@@ -6,9 +6,9 @@ from vlnce_baselines.common.navigator.prompts import *
 from vlnce_baselines.common.navigator.clip import *
 
 class ReThinkNav():
-    def __init__(self, device, llm_type, api_key):
+    def __init__(self, device, llm_type, api_key, thinking=False):
         self.device = device
-        self.llm = llmClient(llm_type, api_key)
+        self.llm = llmClient(llm_type, api_key, thinking=thinking)
         
     # =====================================
     # ===== Instruction Comprehension =====
@@ -117,8 +117,9 @@ class ReThinkNav():
         )
 
         clean_response = re.sub(r'<think>.*?</think>', '', response, flags=re.DOTALL).strip() if '<think>' in response else response
+        self.completion_response = clean_response
+        logger.info("Completion response: %s", clean_response)
         if "Executed Actions" in clean_response:
-            logger.info("Executed Actions " + clean_response)
             if "Executed Actions:" in clean_response:
                 return clean_response.split("Executed Actions:")[1].strip()
             else:

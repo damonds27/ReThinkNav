@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import re
 
 
 METRICS = frozenset(("steps_taken", "distance_to_goal", "success", "oracle_success",
@@ -56,3 +57,13 @@ def episode_action(episode_id, target_ids, completed_ids, visited_ids, selected_
         return "stop"
     visited_ids.add(episode_id)
     return "skip" if episode_id in completed_ids or (selected_ids is not None and episode_id not in selected_ids) else "run"
+
+
+def completion_status(response, allow_unknown=False):
+    """Return last standalone field, all raw values, and whether values conflict."""
+    fields = re.findall(r"(?im)^[ \t]*Done_or_Not[ \t]*:[ \t]*([^\r\n]*)", response or "")
+    values = [value.strip() for value in fields]
+    normalized = [value.lower() for value in values]
+    allowed = {"done", "not", "unknown"} if allow_unknown else {"done", "not"}
+    status = normalized[-1] if normalized and normalized[-1] in allowed else "unknown"
+    return status, values, len(set(normalized)) > 1

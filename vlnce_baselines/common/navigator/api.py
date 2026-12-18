@@ -9,10 +9,14 @@ from tenacity import retry, wait_random_exponential, stop_after_attempt
 
 
 class llmClient:
-    def __init__(self, model_type = '', api_key=None, base_url=None):
+    def __init__(self, model_type = '', api_key=None, base_url=None, thinking=False):
+        if thinking and model_type != "qwen3.8:27b":
+            raise ValueError("Thinking mode is currently supported only for qwen3.8:27b")
+        self.thinking = thinking
         # Per-request telemetry; populated by gpt_infer().
         self.request_stats = []
         self.last_request_elapsed_seconds = None
+        self.last_attempt_count = 0
         '''
         Initialize LLM client based on model type and API key.
         
@@ -68,6 +72,7 @@ class llmClient:
 
     @retry(wait=wait_random_exponential(min=1, max=2), stop=stop_after_attempt(2), reraise=True)
     def _completion_with_backoff(self, **kwargs):
+        self.last_attempt_count += 1
         # Disable SDK retries so Tenacity alone controls the attempt budget.
         return self.client.with_options(timeout=60.0, max_retries=0).chat.completions.create(**kwargs)
 
@@ -105,6 +110,7 @@ class llmClient:
         })
 
     def gpt_infer(self, system_prompt, user_prompt, num_output=1, images=None):
+        self.last_attempt_count = 0
         if images:
             user_content = [{"type": "text", "text": user_prompt}]
             for image in images:
@@ -126,7 +132,7 @@ class llmClient:
             "temperature": 0
         }
         if self.model == "qwen3.8:27b":
-            request_params["extra_body"] = {"reasoning_effort": "none"}
+            request_params["extra_body"] = {"reasoning_effort": "high" if self.thinking else "none"}
 
         if num_output == 1:
             request_started_at = time.perf_counter()
