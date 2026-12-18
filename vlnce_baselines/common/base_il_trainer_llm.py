@@ -25,6 +25,7 @@ from gym import Space
 from habitat import Config, logger, make_dataset
 from vlnce_baselines.common.episode_resume import (
     load_episode_results, episode_action, valid_metrics, select_episode_ids, completion_status,
+    write_experiment_manifest,
 )
 from vlnce_baselines.common.timeout_fallback import episode_rng, choose_waypoint, append_timeout_history
 from habitat_baselines.common.base_il_trainer import BaseILTrainer
@@ -373,6 +374,55 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         if len(target_ids) != len(dataset.episodes) or len(target_ids) != 100:
             raise ValueError("Expected 100 unique target episodes in the configured dataset")
         selected_ids = select_episode_ids(config.get("RESUME_EPISODE_IDS", ""), target_ids)
+        fallback_enabled = config.get("TIMEOUT_FALLBACK", False)
+        fallback_seed = config.get("TIMEOUT_FALLBACK_SEED", 0)
+        from vlnce_baselines.common.navigator.api import (
+            model_request_settings, REQUEST_TIMEOUT_SECONDS, MAX_REQUEST_ATTEMPTS,
+        )
+        iterator_options = config.TASK_CONFIG.ENVIRONMENT.ITERATOR_OPTIONS
+        manifest = {
+            "schema_version": 1,
+            "run_timestamp": config.RUN_TIMESTAMP,
+            "experiment_name": config.EXPERIMENT_NAME,
+            "git": json.loads(config.GIT_SNAPSHOT_JSON),
+            "startup_arguments_redacted": json.loads(config.STARTUP_ARGUMENTS_JSON),
+            "config_path": config.EXPERIMENT_CONFIG_PATH,
+            "dataset": {
+                "type": dataset_config.TYPE, "split": dataset_config.SPLIT,
+                "data_path_template": dataset_config.DATA_PATH,
+                "episodes_to_load": dataset_config.EPISODES_TO_LOAD,
+                "target_episode_ids": [str(episode.episode_id) for episode in dataset.episodes],
+                "selected_episode_ids": sorted(selected_ids, key=int),
+                "target_order_note": "dataset order; Habitat iterator may group by scene",
+                "group_by_scene": iterator_options.get("GROUP_BY_SCENE", None),
+                "shuffle": iterator_options.SHUFFLE,
+                "max_scene_repeat_steps": iterator_options.MAX_SCENE_REPEAT_STEPS,
+            },
+            "model": {
+                "requested": config.LLM, "resolved_model_digest": None,
+                "thinking_enabled_requested": config.THINKING,
+                "request_settings": model_request_settings(config.LLM, config.THINKING),
+                "server_effective_thinking": None,
+                "other_sampling_parameters": "server defaults, not recorded",
+            },
+            "navigation": {
+                "prediction": "first valid; at most two predictions on invalid output",
+                "thought_fusion": False, "maximum_steps": 20,
+                "completion_reformat": "one logical request if final field missing or invalid",
+            },
+            "api": {"timeout_seconds_per_attempt": REQUEST_TIMEOUT_SECONDS,
+                    "maximum_attempts": MAX_REQUEST_ATTEMPTS, "sdk_retries": 0},
+            "fallback": {"enabled": fallback_enabled, "seed": fallback_seed},
+            "seeds": {"task": config.TASK_CONFIG.SEED},
+            "runtime": {"cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+                        "num_environments": config.NUM_ENVIRONMENTS,
+                        "simulator_gpu_ids": list(config.SIMULATOR_GPU_IDS)},
+            "paths": {"results_dir": os.path.abspath(config.RESULTS_DIR),
+                      "artifact_dir": os.path.abspath(config.ARTIFACT_DIR),
+                      "running_log": os.path.abspath(os.path.join("logs", "running_log", config.LOG_FILE))},
+        }
+        manifest_path = write_experiment_manifest(config.ARTIFACT_DIR, manifest)
+        logger.info("Experiment manifest: %s", manifest_path)
         results_path = os.path.join(config.RESULTS_DIR, "realtime_stats_rank0.jsonl")
         os.makedirs(config.RESULTS_DIR, exist_ok=True)
         results_lock = open(results_path + ".lock", "a")
@@ -382,8 +432,6 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             results_lock.close()
             raise RuntimeError(f"Another evaluation is using {results_path}")
         restored = load_episode_results(results_path, target_ids)
-        fallback_enabled = config.get("TIMEOUT_FALLBACK", False)
-        fallback_seed = config.get("TIMEOUT_FALLBACK_SEED", 0)
         mixed_results = False
         if os.path.exists(results_path):
             with open(results_path, encoding="utf-8") as stream:
@@ -510,7 +558,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         pred_vp = None
         last_estimation = None
         movements = []
-        clip_sim = CLIPSimilarity()
+        clip_sim = CLIPSimilarity(image_base_dir=os.path.join(config.ARTIFACT_DIR, "images"))
         error_number = 0
         min_step_length = 6
         fallback_count = 0

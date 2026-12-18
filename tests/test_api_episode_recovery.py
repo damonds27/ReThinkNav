@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+import tempfile
 from types import SimpleNamespace
 from pathlib import Path
 import unittest
@@ -160,6 +161,28 @@ class APIRecoveryTests(unittest.TestCase):
         navigator.completion_response = "Done_or_Not: done\nDone_or_Not: not"
         self.assertEqual(resolve(None, navigator, logger, 70, 10), "not")
         llm.gpt_infer.assert_not_called()
+
+    def test_manifest_redaction_and_exclusive_write(self):
+        values = ["run.py", "--api_key", "top-secret", "--token=abc", "API_KEY", "password123",
+                  "--exp_name", "batch", "https://u:p@example.com/path", "https://u:p@example.com/?token=abc"]
+        redacted = resume.redact_startup_arguments(values)
+        for secret in ("top-secret", "abc", "password123", "u:p"):
+            self.assertNotIn(secret, json.dumps(redacted))
+        self.assertIn("batch", redacted)
+        with tempfile.TemporaryDirectory() as directory:
+            path = resume.write_experiment_manifest(directory, {"startup": redacted, "git": {"commit": "abc"}})
+            self.assertEqual(json.loads(Path(path).read_text())["git"]["commit"], "abc")
+            with self.assertRaises(FileExistsError):
+                resume.write_experiment_manifest(directory, {"overwritten": True})
+            self.assertEqual(json.loads(Path(path).read_text())["git"]["commit"], "abc")
+
+    def test_request_metadata_matches_actual_payload(self):
+        self.assertEqual(api.model_request_settings("qwen3.8:27b", True),
+                         {"temperature": 0, "extra_body": {"reasoning_effort": "high"}})
+        self.assertEqual(api.model_request_settings("qwen3.8:27b", False)["extra_body"],
+                         {"reasoning_effort": "none"})
+        self.assertEqual(api.REQUEST_TIMEOUT_SECONDS, 60.0)
+        self.assertEqual(api.MAX_REQUEST_ATTEMPTS, 2)
 
     def test_subset_validation(self):
         for invalid in ("1,1", "1,", "-1", "4"):

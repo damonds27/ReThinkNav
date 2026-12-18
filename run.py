@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import os
+import sys
+import json
 from datetime import datetime
 import torch
 import random
@@ -9,6 +11,7 @@ from habitat import logger
 import habitat_extensions  # noqa: F401
 import vlnce_baselines     # noqa: F401
 from vlnce_baselines.config.default import get_config
+from vlnce_baselines.common.episode_resume import redact_startup_arguments, git_run_snapshot
 from habitat_baselines.common.baseline_registry import baseline_registry
 from habitat_extensions.measures import TopDownMapVLNCE
 
@@ -72,6 +75,7 @@ def run_exp(exp_name: str, exp_config: str,
             llm: str = None, api_key: str = None, target_episode_ids: int = 181,
             resume_episode_ids: str = "", timeout_fallback: bool = False,
             timeout_fallback_seed: int = 0, thinking: bool = False) -> None:
+    git_snapshot = git_run_snapshot()
     config = get_config(exp_config, opts)
     config.defrost()
 
@@ -86,6 +90,9 @@ def run_exp(exp_name: str, exp_config: str,
 
     config.TASK_CONFIG.DATASET.TARGET_EPISODE_IDS = target_episode_ids
     config.EXPERIMENT_NAME = exp_name
+    config.STARTUP_ARGUMENTS_JSON = json.dumps(redact_startup_arguments(sys.argv), ensure_ascii=False)
+    config.GIT_SNAPSHOT_JSON = json.dumps(git_snapshot, ensure_ascii=False)
+    config.EXPERIMENT_CONFIG_PATH = exp_config
     config.ARTIFACT_DIR = os.path.join("logs", "experiment_artifacts", exp_name, config.RUN_TIMESTAMP)
     config.VIDEO_DIR = os.path.join(config.ARTIFACT_DIR, "videos")
     config.TENSORBOARD_DIR = os.path.join(config.ARTIFACT_DIR, "tensorboard")

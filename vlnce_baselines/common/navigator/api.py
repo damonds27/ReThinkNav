@@ -8,6 +8,17 @@ from tenacity import retry, wait_random_exponential, stop_after_attempt
 
 
 
+REQUEST_TIMEOUT_SECONDS = 60.0
+MAX_REQUEST_ATTEMPTS = 2
+
+
+def model_request_settings(model, thinking):
+    settings = {"temperature": 0}
+    if model == "qwen3.8:27b":
+        settings["extra_body"] = {"reasoning_effort": "high" if thinking else "none"}
+    return settings
+
+
 class llmClient:
     def __init__(self, model_type = '', api_key=None, base_url=None, thinking=False):
         if thinking and model_type != "qwen3.8:27b":
@@ -70,11 +81,11 @@ class llmClient:
             return False
         return False
 
-    @retry(wait=wait_random_exponential(min=1, max=2), stop=stop_after_attempt(2), reraise=True)
+    @retry(wait=wait_random_exponential(min=1, max=2), stop=stop_after_attempt(MAX_REQUEST_ATTEMPTS), reraise=True)
     def _completion_with_backoff(self, **kwargs):
         self.last_attempt_count += 1
         # Disable SDK retries so Tenacity alone controls the attempt budget.
-        return self.client.with_options(timeout=60.0, max_retries=0).chat.completions.create(**kwargs)
+        return self.client.with_options(timeout=REQUEST_TIMEOUT_SECONDS, max_retries=0).chat.completions.create(**kwargs)
 
     @staticmethod
     def _encode_image(image):
@@ -126,13 +137,8 @@ class llmClient:
             {"role": "user", "content": user_content}
         ]
 
-        request_params = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": 0
-        }
-        if self.model == "qwen3.8:27b":
-            request_params["extra_body"] = {"reasoning_effort": "high" if self.thinking else "none"}
+        request_params = {"model": self.model, "messages": messages}
+        request_params.update(model_request_settings(self.model, self.thinking))
 
         if num_output == 1:
             request_started_at = time.perf_counter()

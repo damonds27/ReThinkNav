@@ -149,6 +149,49 @@ class TimeoutFallbackTests(unittest.TestCase):
         self.assertEqual((ns["nav_history"], ns["error_number"], ns["fallback_count"]), ([], 0, 0))
         self.assertEqual(ns["recovery_streak"], 2)
 
+    def test_episode_entry_same_scene_cross_scene_resume_and_fallback(self):
+        tree = ast.parse((ROOT / "vlnce_baselines/common/base_il_trainer_llm.py").read_text())
+        entry = next(n for n in ast.walk(tree) if isinstance(n, ast.If)
+                     and ast.dump(n.test) == ast.dump(ast.parse("current_step == 0", mode="eval").body)
+                     and any(isinstance(x, ast.Name) and x.id == "episode_action" for x in ast.walk(n)))
+        wrapper = ast.parse("for ignored in range(1):\n    pass\n")
+        wrapper.body[0].body = [entry]
+        code = compile(ast.fix_missing_locations(wrapper), "actual-episode-entry", "exec")
+        for scene, action, step in (("same", "run", 0), ("changed", "run", 0),
+                                    ("resume-skip", "skip", 0), ("fallback-continuation", "run", 1)):
+            with self.subTest(scene=scene):
+                env = type("Env", (), {"reset_at": lambda self, i: ["new-observation"]})()
+                ns = dict(current_step=step, episode_action=lambda *args: action, ep=70,
+                          target_ids={"70"}, restored={}, visited=set(), selected_ids={"70"},
+                          observations=["old-observation"], envs=env, needs_refresh=False,
+                          last_estimation="old", movements=["old"], min_step_length=8,
+                          nav_history=["old"], error_number=3, score=1, pred_vp="2",
+                          fallback_count=2, history_timeout_count=1, fallback_rng=None,
+                          fallback_seed=1, fallback_enabled=False, episode_rng=fallback.episode_rng,
+                          recovery_streak=2)
+                exec(code, ns)
+                if action == "run" and step == 0:
+                    self.assertEqual((ns["last_estimation"], ns["movements"], ns["min_step_length"], ns["nav_history"]),
+                                     (None, [], 6, []))
+                else:
+                    self.assertEqual((ns["last_estimation"], ns["movements"], ns["min_step_length"], ns["nav_history"]),
+                                     ("old", ["old"], 8, ["old"]))
+                self.assertEqual(ns["recovery_streak"], 2)
+                if action == "skip":
+                    self.assertTrue(ns["needs_refresh"])
+
+    def test_clip_loop_images_are_from_current_run(self):
+        tree = ast.parse((ROOT / "vlnce_baselines/common/base_il_trainer_llm.py").read_text())
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Name) and n.func.id == "CLIPSimilarity"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([k.arg for k in calls[0].keywords], ["image_base_dir"])
+        expr = ast.Expression(calls[0].keywords[0].value)
+        import os
+        config = type("Config", (), {"ARTIFACT_DIR": "/tmp/run-a"})()
+        self.assertEqual(eval(compile(ast.fix_missing_locations(expr), "clip-path", "eval"),
+                              {"os": os, "config": config}), "/tmp/run-a/images")
+
     def test_seed_isolated_and_empty_candidates(self):
         state = random.getstate()
         a = fallback.episode_rng(12, 181)
