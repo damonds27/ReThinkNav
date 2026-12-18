@@ -15,12 +15,14 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 import torch.distributed as distr
 import torch.multiprocessing as mp
 import gzip
+import fcntl
 from copy import deepcopy
 
 import shutil
 import tqdm
 from gym import Space
-from habitat import Config, logger
+from habitat import Config, logger, make_dataset
+from vlnce_baselines.common.episode_resume import load_episode_results, episode_action, valid_metrics
 from habitat_baselines.common.base_il_trainer import BaseILTrainer
 from habitat_baselines.common.baseline_registry import baseline_registry
 from habitat_baselines.common.environments import get_env_class
@@ -335,6 +337,29 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             )
             if os.path.exists(fname):
                 print(f"Overwriting existing evaluation results at: {fname}") 
+        if self.world_size != 1 or config.NUM_ENVIRONMENTS != 1 or len(config.SIMULATOR_GPU_IDS) != 1:
+            raise ValueError("Episode recovery requires one GPU and one environment")
+        dataset_config = config.TASK_CONFIG.DATASET.clone()
+        dataset_config.defrost()
+        dataset_config.EPISODES_ALLOWED = self.traj
+        dataset_config.freeze()
+        dataset = make_dataset(dataset_config.TYPE, config=dataset_config)
+        target_ids = {str(episode.episode_id) for episode in dataset.episodes}
+        if len(target_ids) != len(dataset.episodes) or len(target_ids) != 100:
+            raise ValueError("Expected 100 unique target episodes in the configured dataset")
+        results_path = os.path.join(config.RESULTS_DIR, "realtime_stats_rank0.jsonl")
+        os.makedirs(config.RESULTS_DIR, exist_ok=True)
+        results_lock = open(results_path + ".lock", "a")
+        try:
+            fcntl.flock(results_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            results_lock.close()
+            raise RuntimeError(f"Another evaluation is using {results_path}")
+        restored = load_episode_results(results_path, target_ids)
+        resume_count = len(restored)
+        expected_count = os.environ.get("RETHINK_RESUME_COUNT")
+        if expected_count is not None and int(expected_count) != resume_count:
+            raise ValueError(f"Expected {expected_count} records in {results_path}, got {resume_count}")
         envs = construct_envs(
             config, get_env_class(config.ENV_NAME),
             auto_reset_done=False,
@@ -358,24 +383,11 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         self.policy.eval() 
         self.waypoint_predictor.eval()
         observations = envs.reset()
-        stats_episodes = {}
-        resume_count = int(os.environ.get("RETHINK_RESUME_COUNT", "0"))
-        if resume_count:
-            if self.world_size != 1 or envs.num_envs != 1 or resume_count < 0:
-                raise ValueError("Resume requires one GPU, one environment and a positive count")
-            path = os.path.join(config.RESULTS_DIR, "realtime_stats_rank0.jsonl")
-            with open(path, encoding="utf-8") as stream:
-                records = [json.loads(line) for line in stream if line.strip()]
-            if len(records) != resume_count:
-                raise ValueError(f"Expected {resume_count} records in {path}, got {len(records)}")
-            restored = {str(r["episode_id"]): r["metrics"] for r in records}
-            if len(restored) != resume_count:
-                raise ValueError("Duplicate episode in resume file")
-        else:
-            restored = {}
+        stats_episodes = {int(k): v for k, v in restored.items()}
         expected = os.environ.get("RETHINK_EXPECT_NEXT")
         needs_refresh = False
         timed_out = set()
+        visited = set()
         from openai import APITimeoutError
 
         current_step = 0
@@ -466,16 +478,16 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         error_number = 0
         min_step_length = 6
         start_episode = envs.current_episodes()[0].episode_id if envs.num_envs > 0 else None
-        while envs.num_envs > 0 and len(stats_episodes) + len(timed_out) < episodes_to_eval:
+        while envs.num_envs > 0 and (len(visited) < len(target_ids) or current_step > 0):
             ep = envs.current_episodes()[0].episode_id
-            if ep in timed_out or ep in stats_episodes:
-                break
-            if str(ep) in restored:
-                stats_episodes[ep] = restored.pop(str(ep))
-                observations[0] = envs.reset_at(0)[0]
-                current_step = 0
-                needs_refresh = True
-                continue
+            if current_step == 0:
+                action = episode_action(ep, target_ids, restored, visited)
+                if action == "stop":
+                    break
+                if action == "skip":
+                    observations[0] = envs.reset_at(0)[0]
+                    needs_refresh = True
+                    continue
             if current_step == 0 and expected and str(ep) != expected:
                 raise ValueError(f"Expected {expected}, got {ep}")
             expected = None
@@ -683,7 +695,10 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     nDTW = np.exp(-dtw_distance / (len(gt_con_path) * config.TASK_CONFIG.TASK.SUCCESS_DISTANCE))
 
                     metric['ndtw'] = nDTW
-                    stats_episodes[current_episodes[i].episode_id] = metric 
+                    if not valid_metrics(metric):
+                        raise ValueError(f"Invalid metrics for episode {current_episodes[i].episode_id}")
+                    if str(current_episodes[i].episode_id) in restored:
+                        raise ValueError(f"Refusing duplicate result for episode {current_episodes[i].episode_id}")
 
 
                     if True: 
@@ -697,6 +712,8 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                         "metrics": metric,
                         "timestamp": time.time()
                     }) + "\n") 
+                    stats_episodes[current_episodes[i].episode_id] = metric
+                    restored[str(current_episodes[i].episode_id)] = metric
                         
                     observations[i] = envs.reset_at(i)[0]
                     instruction, images_list = self.generate_input_without_delete(observations[i],current_step, envs.current_episodes()[0].episode_id)
@@ -720,9 +737,8 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 envs_to_pause = []
                 next_episodes = envs.current_episodes()
 
-                for i in range(envs.num_envs):
-                    if next_episodes[i].episode_id in stats_episodes:
-                        envs_to_pause.append(i)
+                # A completed episode may occur between two missing ones.  The
+                # next loop iteration skips it instead of pausing the worker.
 
                 headings = torch.tensor(headings)
                 (
@@ -789,8 +805,9 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             pbar.close()
         if self.world_size > 1:
             distr.barrier()
-        if timed_out or restored:
-            logger.warning(f"Incomplete evaluation: {len(stats_episodes)} completed, pending {timed_out}, unmatched {list(restored)}. Resume from JSONL.")
+        missing = target_ids - set(restored)
+        if missing or set(restored) != target_ids:
+            logger.warning(f"Incomplete evaluation: {len(restored)} completed, missing {sorted(missing)}, timed out {sorted(timed_out)}. Resume from JSONL.")
             return
         aggregated_stats = {}
         num_episodes = len(stats_episodes)
