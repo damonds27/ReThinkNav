@@ -53,6 +53,10 @@ def main():
         default=0,
         help="target episode ids to load",
     )
+    parser.add_argument(
+        "--resume-episode-ids", default="",
+        help="Comma-separated episode IDs to evaluate in this run; full evaluation targets remain unchanged",
+    )
     args = parser.parse_args()
     run_exp(**vars(args))
 
@@ -74,7 +78,8 @@ def modify_config(config_path, output_path, new_target_episode_id):
     
 def run_exp(exp_name: str, exp_config: str, 
             opts=None, local_rank=None,
-            llm: str = None, api_key: str = None, target_episode_ids: int = 181) -> None:
+            llm: str = None, api_key: str = None, target_episode_ids: int = 181,
+            resume_episode_ids: str = "") -> None:
     config_path = "habitat_extensions/config/vlnce_task.yaml"        
     output_path = "habitat_extensions/config/vlnce_task.yaml"
     new_target_episode_id = target_episode_ids      
@@ -95,6 +100,7 @@ def run_exp(exp_name: str, exp_config: str,
     config.local_rank = local_rank
 
     config.TARGET_EPISODE_IDS = target_episode_ids
+    config.RESUME_EPISODE_IDS = resume_episode_ids
 
 
 

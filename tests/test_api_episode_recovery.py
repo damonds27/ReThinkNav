@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import MagicMock, patch
 
 import httpx
 import openai
@@ -49,13 +50,53 @@ class APIRecoveryTests(unittest.TestCase):
         finally:
             api.llmClient._completion_with_backoff.retry.wait = previous_wait
 
-    def test_failure_circuit(self):
-        for status in (502, 503, 504, None):
-            self.assertFalse(resume.stop_on_api_failure(status, False, False, 1))
-            self.assertTrue(resume.stop_on_api_failure(status, False, False, 3))
-        self.assertTrue(resume.stop_on_api_failure(None, True, False, 1))
-        self.assertFalse(resume.stop_on_api_failure(None, True, True, 1))
-        self.assertTrue(resume.stop_on_api_failure(401, False, False, 1))
+    def test_local_service_requires_confirmed_connection_failure(self):
+        client = api.llmClient("qwen3.8:27b")
+        probe = MagicMock()
+        probe.__enter__.return_value = probe
+        try:
+            with patch.object(api.httpx, "Client", return_value=probe):
+                probe.get.side_effect = httpx.ConnectError("refused")
+                self.assertTrue(client.local_service_unavailable())
+                probe.get.side_effect = httpx.ReadTimeout("slow")
+                self.assertFalse(client.local_service_unavailable())
+                probe.get.side_effect = None
+                self.assertFalse(client.local_service_unavailable())
+        finally:
+            client.client.close()
+
+    def test_subset_resume_timeout_and_complete_target(self):
+        targets = {str(i) for i in range(100)}
+        selected = resume.select_episode_ids(
+            ",".join(str(i) for i in range(88, 97)), targets
+        )
+        completed = {str(i): {} for i in range(88)}
+        visited = set()
+        attempted = []
+        for i in range(100):
+            if resume.episode_action(i, targets, completed, visited, selected) == "run":
+                attempted.append(i)
+                if i != 89:  # A timeout must leave the episode pending.
+                    completed[str(i)] = {}
+        self.assertEqual(attempted, list(range(88, 97)))
+        self.assertEqual(len(completed), 96)
+        self.assertEqual(targets - set(completed), {"89", "97", "98", "99"})
+        visited.clear()
+        retried = []
+        for i in range(100):
+            if resume.episode_action(i, targets, completed, visited, selected) == "run":
+                retried.append(i)
+                completed[str(i)] = {}
+        self.assertEqual(retried, [89])
+        self.assertEqual(len(completed), 97)
+        self.assertNotEqual(set(completed), targets)
+        self.assertEqual(targets - set(completed), {"97", "98", "99"})
+
+    def test_subset_validation(self):
+        for invalid in ("1,1", "1,", "-1", "4"):
+            with self.assertRaises(ValueError):
+                resume.select_episode_ids(invalid, {"1", "2", "3"})
+        self.assertEqual(resume.select_episode_ids("", {"1", "2"}), {"1", "2"})
 
 
 if __name__ == "__main__":

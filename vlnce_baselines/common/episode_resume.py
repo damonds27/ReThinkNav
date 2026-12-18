@@ -14,11 +14,17 @@ def valid_metrics(metrics):
                     and math.isfinite(metrics[k]) for k in METRICS))
 
 
-def stop_on_api_failure(status, connection_error, timed_out, consecutive_failures):
-    """Stop promptly for a down service or repeated failed episodes."""
-    return ((connection_error and not timed_out)
-            or (status is not None and status not in (500, 502, 503, 504))
-            or consecutive_failures >= 3)
+def select_episode_ids(value, target_ids):
+    """Validate a per-run selection without changing the full target set."""
+    if not value:
+        return set(target_ids)
+    parts = value.split(",")
+    if any(not part.strip().isdigit() for part in parts):
+        raise ValueError("Resume episode IDs must be comma-separated integers")
+    selected = {str(int(part.strip())) for part in parts}
+    if len(selected) != len(parts) or not selected <= target_ids:
+        raise ValueError("Resume episode IDs must be unique members of the target dataset")
+    return selected
 
 
 def load_episode_results(path, target_ids):
@@ -41,7 +47,7 @@ def load_episode_results(path, target_ids):
     return results
 
 
-def episode_action(episode_id, target_ids, completed_ids, visited_ids):
+def episode_action(episode_id, target_ids, completed_ids, visited_ids, selected_ids=None):
     """Return run, skip, or stop; a repeated ID marks the end of a pass."""
     episode_id = str(episode_id)
     if episode_id not in target_ids:
@@ -49,4 +55,4 @@ def episode_action(episode_id, target_ids, completed_ids, visited_ids):
     if episode_id in visited_ids:
         return "stop"
     visited_ids.add(episode_id)
-    return "skip" if episode_id in completed_ids else "run"
+    return "skip" if episode_id in completed_ids or (selected_ids is not None and episode_id not in selected_ids) else "run"

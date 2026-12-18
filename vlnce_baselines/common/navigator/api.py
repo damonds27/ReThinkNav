@@ -51,6 +51,20 @@ class llmClient:
     def set_model(self, model):
         self.model = model
 
+    def local_service_unavailable(self):
+        """Only a failed TCP connection to local Ollama confirms it is down."""
+        endpoint = urlparse(str(self.client.base_url))
+        if endpoint.hostname not in ("127.0.0.1", "localhost", "::1"):
+            return False
+        try:
+            with httpx.Client(trust_env=False, timeout=3.0) as client:
+                client.get(f"{endpoint.scheme}://{endpoint.netloc}/api/tags")
+        except httpx.ConnectError:
+            return True
+        except httpx.RequestError:
+            return False
+        return False
+
     @retry(wait=wait_random_exponential(min=1, max=2), stop=stop_after_attempt(2), reraise=True)
     def _completion_with_backoff(self, **kwargs):
         # Disable SDK retries so Tenacity alone controls the attempt budget.

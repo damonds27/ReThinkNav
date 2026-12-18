@@ -23,7 +23,7 @@ import tqdm
 from gym import Space
 from habitat import Config, logger, make_dataset
 from vlnce_baselines.common.episode_resume import (
-    load_episode_results, episode_action, valid_metrics, stop_on_api_failure,
+    load_episode_results, episode_action, valid_metrics, select_episode_ids,
 )
 from habitat_baselines.common.base_il_trainer import BaseILTrainer
 from habitat_baselines.common.baseline_registry import baseline_registry
@@ -349,6 +349,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         target_ids = {str(episode.episode_id) for episode in dataset.episodes}
         if len(target_ids) != len(dataset.episodes) or len(target_ids) != 100:
             raise ValueError("Expected 100 unique target episodes in the configured dataset")
+        selected_ids = select_episode_ids(config.get("RESUME_EPISODE_IDS", ""), target_ids)
         results_path = os.path.join(config.RESULTS_DIR, "realtime_stats_rank0.jsonl")
         os.makedirs(config.RESULTS_DIR, exist_ok=True)
         results_lock = open(results_path + ".lock", "a")
@@ -391,7 +392,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         needs_refresh = False
         timed_out = set()
         visited = set()
-        from openai import APIError, APIConnectionError, APITimeoutError
+        from openai import APIError, APIConnectionError
 
         current_step = 0
         instruction, images_list = self.generate_input_without_delete(observations[-1], current_step, envs.current_episodes()[0].episode_id)
@@ -480,12 +481,11 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         clip_sim = CLIPSimilarity()
         error_number = 0
         min_step_length = 6
-        consecutive_api_failures = 0
         start_episode = envs.current_episodes()[0].episode_id if envs.num_envs > 0 else None
         while envs.num_envs > 0 and (len(visited) < len(target_ids) or current_step > 0):
             ep = envs.current_episodes()[0].episode_id
             if current_step == 0:
-                action = episode_action(ep, target_ids, restored, visited)
+                action = episode_action(ep, target_ids, restored, visited, selected_ids)
                 if action == "stop":
                     break
                 if action == "skip":
@@ -726,7 +726,6 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     }) + "\n") 
                     stats_episodes[current_episodes[i].episode_id] = metric
                     restored[str(current_episodes[i].episode_id)] = metric
-                    consecutive_api_failures = 0
                         
                     observations[i] = envs.reset_at(i)[0]
                     instruction, images_list = self.generate_input_without_delete(observations[i],current_step, envs.current_episodes()[0].episode_id)
@@ -780,10 +779,8 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 with open(os.path.join(config.RESULTS_DIR, "api_failures_rank0.jsonl"), "a") as f:
                     f.write(json.dumps(failure, ensure_ascii=False) + "\n")
                 timed_out.add(ep)
-                consecutive_api_failures += 1
-                if stop_on_api_failure(status, isinstance(error, APIConnectionError),
-                                       isinstance(error, APITimeoutError), consecutive_api_failures):
-                    nav_logger.error("Stopping evaluation after API failures; incomplete episodes remain pending")
+                if isinstance(error, APIConnectionError) and navigator.llm.local_service_unavailable():
+                    nav_logger.error("Stopping evaluation: local Ollama is unreachable; incomplete episodes remain pending")
                     break
                 if pbar is not None:
                     pbar.update()
