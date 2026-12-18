@@ -1,5 +1,6 @@
 import re
 import random
+from openai import APIError
 from vlnce_baselines.common.navigator.api import *
 from vlnce_baselines.common.navigator.prompts import *
 from vlnce_baselines.common.navigator.clip import *
@@ -248,6 +249,8 @@ class ReThinkNav():
             logger.info(f"In test decision the predicted direction: {next_vp}")
             logger.info(f"In test decision the predicted thought: {cleaned_pred_thought[next_vp]}")
             return next_vp, cleaned_pred_thought[next_vp], error_number
+        except APIError:
+            raise
         except Exception as e:
             logger.info(f"Error in test decision {e}")
             error_number += 1
@@ -299,6 +302,8 @@ class ReThinkNav():
             logger.info(f"In test decision the predicted direction: {next_vp}")
             logger.info(f"In test decision the predicted thought: {cleaned_pred_thought[next_vp]}")
             return next_vp, cleaned_pred_thought[next_vp], error_number
+        except APIError:
+            raise
         except Exception as e:
             logger.info(f"Error in test decision {e}")
             error_number += 1

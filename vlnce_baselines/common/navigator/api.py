@@ -1,4 +1,6 @@
 from openai import OpenAI
+import httpx
+from urllib.parse import urlparse
 import base64
 from io import BytesIO
 import time
@@ -22,13 +24,18 @@ class llmClient:
             self.model = model_type
             self.client = OpenAI(
                 api_key="not-needed",
-                base_url="http://localhost:11434/v1/"
+                base_url="http://localhost:11434/v1/",
+                http_client=httpx.Client(trust_env=False)
             )
         elif model_type == "qwen3.8:27b":
             self.model = model_type
+            endpoint = base_url or "http://127.0.0.1:11434/v1/"
+            # A local Ollama connection must not be sent to an HTTP proxy.
+            local = urlparse(endpoint).hostname in ("127.0.0.1", "localhost", "::1")
             self.client = OpenAI(
                 api_key="not-needed",
-                base_url=base_url or "http://127.0.0.1:11434/v1/"
+                base_url=endpoint,
+                **({"http_client": httpx.Client(trust_env=False)} if local else {})
             )
         elif model_type == "qwen3-max-preview":
             self.model = model_type

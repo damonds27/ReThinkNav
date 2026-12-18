@@ -22,7 +22,9 @@ import shutil
 import tqdm
 from gym import Space
 from habitat import Config, logger, make_dataset
-from vlnce_baselines.common.episode_resume import load_episode_results, episode_action, valid_metrics
+from vlnce_baselines.common.episode_resume import (
+    load_episode_results, episode_action, valid_metrics, stop_on_api_failure,
+)
 from habitat_baselines.common.base_il_trainer import BaseILTrainer
 from habitat_baselines.common.baseline_registry import baseline_registry
 from habitat_baselines.common.environments import get_env_class
@@ -366,6 +368,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             episodes_allowed=self.traj
         ) 
 
+        self._eval_envs = envs
         envs.number_of_episodes = [100] # set the number of episodes
         dataset_length = sum(envs.number_of_episodes) 
         print('local rank:', self.local_rank, '|', 'dataset length:', dataset_length)
@@ -388,7 +391,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         needs_refresh = False
         timed_out = set()
         visited = set()
-        from openai import APITimeoutError
+        from openai import APIError, APIConnectionError, APITimeoutError
 
         current_step = 0
         instruction, images_list = self.generate_input_without_delete(observations[-1], current_step, envs.current_episodes()[0].episode_id)
@@ -477,6 +480,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         clip_sim = CLIPSimilarity()
         error_number = 0
         min_step_length = 6
+        consecutive_api_failures = 0
         start_episode = envs.current_episodes()[0].episode_id if envs.num_envs > 0 else None
         while envs.num_envs > 0 and (len(visited) < len(target_ids) or current_step > 0):
             ep = envs.current_episodes()[0].episode_id
@@ -516,9 +520,12 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             agent_state = envs.call_at(0, "get_agent_info", {})
             current_position = agent_state['position']
             current_heading = agent_state['heading']
+            api_stage = "navigation"
             try:
                 if instruction not in actions_cache.keys():
+                    api_stage = "get_actions"
                     actions = navigator.get_actions(instruction)
+                    api_stage = "get_landmarks"
                     landmarks = navigator.get_landmarks(actions)
                     actions_cache[instruction] = {"actions": actions, "landmarks": landmarks}
                     with open(actions_cache_path, "w", encoding="utf-8") as f2:
@@ -572,6 +579,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     if current_step != 0:
                         nav_logger.info("========== Compute Relative Movements ==========")
                         movements = navigator.compute_relative_movements(nav_logger, position_history)
+                    api_stage = "estimate_completion"
                     estimation = navigator.estimate_completion(nav_logger, actions, landmarks, history_traj, observation, last_estimation, movements, viewpoint_images)
                     last_estimation = estimation
 
@@ -596,9 +604,11 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                         detect_flag = loop_flags
 
                         if not detect_flag:
+                            api_stage = "move_to_next_vp"
                             nav_logger.info("========== Next Action Prediction ==========")
                             predictions, thoughts, break_flag, score, pred_vp = navigator.move_to_next_vp(nav_logger, current_step, instruction, actions, landmarks, history_traj, estimation, observation, observe_dict, viewpoint_images)
                         else:
+                            api_stage = "move_to_next_vp_with_loop"
                             nav_logger.info("========== Next Action Prediction in Loop ==========")
                             valid_viewpoints = set(map(str, observe_dict.keys()))
                             match_step_info, match_step_vp, current_step_id, current_step_score = navigator.compare_matched_visual_similarity(
@@ -616,6 +626,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                         pred_thought = dict(zip(predictions, thoughts))
                         
                         nav_logger.info("========== Test Decision ==========")
+                        api_stage = "test_decisions"
                         next_vp, thought, error_number = navigator.test_decisions(nav_logger, pred_thought, observation, instruction, error_number, observe_dict)
 
 
@@ -636,6 +647,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     outputs = envs.step(env_actions)                 
                     curr_observe = observe_dict[next_vp]
                     nav_logger.info("========== save history ==========")
+                    api_stage = "save_history"
                     nav_history = navigator.save_history(nav_logger, current_step, next_vp, thought, curr_observe, nav_history, viewpoint_images)
                 
                     observations, _, dones, infos = [list(x) for x in zip(*outputs)]
@@ -714,6 +726,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     }) + "\n") 
                     stats_episodes[current_episodes[i].episode_id] = metric
                     restored[str(current_episodes[i].episode_id)] = metric
+                    consecutive_api_failures = 0
                         
                     observations[i] = envs.reset_at(i)[0]
                     instruction, images_list = self.generate_input_without_delete(observations[i],current_step, envs.current_episodes()[0].episode_id)
@@ -756,13 +769,22 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     rgb_frames,
                 )
                 headings = headings.tolist()
-            except APITimeoutError:
+            except APIError as error:
                 if envs.num_envs != 1 or self.world_size != 1:
                     raise
-                nav_logger.warning(f"Timeout at episode {ep}, step {current_step}; pending retry")
-                with open(os.path.join(config.RESULTS_DIR, "timeouts_rank0.jsonl"), "a") as f:
-                    f.write(json.dumps(dict(episode_id=ep, step=current_step, timestamp=time.time())) + "\n")
+                status = getattr(error, "status_code", None)
+                failure = dict(episode_id=ep, step=current_step, stage=api_stage,
+                               error_type=type(error).__name__, status_code=status,
+                               reason=str(error), timestamp=time.time())
+                nav_logger.warning(f"API failure; episode pending retry: {failure}")
+                with open(os.path.join(config.RESULTS_DIR, "api_failures_rank0.jsonl"), "a") as f:
+                    f.write(json.dumps(failure, ensure_ascii=False) + "\n")
                 timed_out.add(ep)
+                consecutive_api_failures += 1
+                if stop_on_api_failure(status, isinstance(error, APIConnectionError),
+                                       isinstance(error, APITimeoutError), consecutive_api_failures):
+                    nav_logger.error("Stopping evaluation after API failures; incomplete episodes remain pending")
+                    break
                 if pbar is not None:
                     pbar.update()
                 current_step, nav_history, last_estimation, movements = 0, [], None, []
@@ -801,7 +823,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         envs.close()
         nav_logger.removeHandler(nav_handler)
         nav_handler.close()
-        if config.use_pbar:
+        if pbar is not None:
             pbar.close()
         if self.world_size > 1:
             distr.barrier()
@@ -944,5 +966,27 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             
     
         self.traj = self.collect_val_traj()
-        self._eval_llm()
+        self._eval_envs = None
+        try:
+            self._eval_llm()
+        finally:
+            if self._eval_envs is not None:
+                active_error = sys.exc_info()[0] is not None
+                try:
+                    self._eval_envs.close()
+                except Exception:
+                    workers = list(getattr(self._eval_envs, "_workers", ()))
+                    workers += [item[-1] for item in getattr(self._eval_envs, "_paused", ())]
+                    for worker in workers:
+                        if worker.is_alive():
+                            worker.terminate()
+                        worker.join(timeout=5)
+                        if worker.is_alive():
+                            worker.kill()
+                            worker.join(timeout=5)
+                    self._eval_envs._is_closed = True
+                    if active_error:
+                        logger.exception("Failed to close VectorEnv cleanly")
+                    else:
+                        raise
 

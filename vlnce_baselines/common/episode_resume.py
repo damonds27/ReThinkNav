@@ -14,6 +14,13 @@ def valid_metrics(metrics):
                     and math.isfinite(metrics[k]) for k in METRICS))
 
 
+def stop_on_api_failure(status, connection_error, timed_out, consecutive_failures):
+    """Stop promptly for a down service or repeated failed episodes."""
+    return ((connection_error and not timed_out)
+            or (status is not None and status not in (500, 502, 503, 504))
+            or consecutive_failures >= 3)
+
+
 def load_episode_results(path, target_ids):
     targets = {str(episode_id) for episode_id in target_ids}
     results = {}
