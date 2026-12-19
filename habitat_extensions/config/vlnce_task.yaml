@@ -54,4 +54,4 @@ DATASET:
   DATA_PATH: data/datasets/R2R_VLNCE_v1-2_preprocessed/{split}/OpenNav_R2R-CE_100_bertidx.json.gz
   SCENES_DIR: data/scene_datasets/
   EPISODES_TO_LOAD: 100
-  TARGET_EPISODE_IDS: 7
+  TARGET_EPISODE_IDS: 0
