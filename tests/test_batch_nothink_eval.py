@@ -49,8 +49,16 @@ class BatchTests(unittest.TestCase):
                 batch.read_results(p, ['1', '2', '3'])
 
     def test_full_controller_batches_resume_and_unload_and_stop_on_failure(self):
-        for fail in (False, True):
-            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
+        cases = [
+            (False, '', [['2', '3'], ['4']], {'1', '2', '3', '4'}, 1),
+            (True, '', [['2', '3']], {'1', '2'}, 0),
+            (False, '2', [['3', '4']], {'1', '3', '4'}, 0),
+            (False, '1,3', [['2', '4']], {'1', '2', '4'}, 0),
+            (False, '2,3,4', [], {'1'}, 0),
+            (True, '2', [['3', '4']], {'1', '3'}, 0),
+        ]
+        for fail, skip, expected_calls, expected_ids, rest_count in cases:
+            with self.subTest(fail=fail, skip=skip), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 path = root / 'results.jsonl'
                 path.write_bytes(line('1'))
@@ -67,7 +75,7 @@ class BatchTests(unittest.TestCase):
                                 stream.write(line(item))
                     def poll(self):
                         return 0
-                args = type('Args', (), {'batch_size': 2, 'rest_seconds': 0, 'python': 'fake'})()
+                args = type('Args', (), {'batch_size': 2, 'rest_seconds': 0, 'python': 'fake', 'skip_episode_ids': skip})()
                 patches = [mock.patch.object(batch, 'ROOT', root), mock.patch.object(batch, 'RESULTS', path),
                            mock.patch.object(batch, 'ordered_targets', return_value=['1', '2', '3', '4']),
                            mock.patch.object(batch, 'monitor', return_value=None),
@@ -78,14 +86,24 @@ class BatchTests(unittest.TestCase):
                     if fail:
                         with self.assertRaisesRegex(ValueError, 'missing'):
                             batch.run(args)
-                        self.assertEqual(len(calls), 1)
-                        unload.assert_not_called()
                     else:
                         batch.run(args)
-                        self.assertEqual(calls, [['2', '3'], ['4']])
-                        unload.assert_called_once()
-                        self.assertEqual(len(batch.read_results(path, ['1', '2', '3', '4'])[1]), 4)
+                    self.assertEqual(calls, expected_calls)
+                    self.assertEqual(unload.call_count, rest_count)
+                    self.assertEqual(set(batch.read_results(path, ['1', '2', '3', '4'])[1]), expected_ids)
+                    manifest = next((root / 'logs/batch_scheduler').rglob('scheduler_manifest.json'))
+                    self.assertEqual(json.loads(manifest.read_text())['skip_episode_ids'],
+                                     skip.split(',') if skip else [])
                 self.assertTrue(path.read_bytes().startswith(original))
+
+    def test_skip_ids_must_be_unique_valid_targets(self):
+        args = type('Args', (), {'skip_episode_ids': '2,2'})()
+        with mock.patch.object(batch, 'ordered_targets', return_value=['1', '2']):
+            with self.assertRaises(ValueError):
+                batch.run(args)
+            args.skip_episode_ids = '3'
+            with self.assertRaises(ValueError):
+                batch.run(args)
 
     def test_unload_failure_stops_next_batch(self):
         # The controller propagates unload_model errors rather than retrying a batch.
