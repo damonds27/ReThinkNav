@@ -167,6 +167,9 @@ def lock(path):
 def run(args):
     os.chdir(ROOT)
     order = ordered_targets()
+    skipped = (resume.select_episode_ids(args.skip_episode_ids, set(order))
+               if args.skip_episode_ids else set())
+    scheduled = [episode for episode in order if episode not in skipped]
     # Use a separate controller lock: the evaluation itself locks its results file.
     with lock(str(RESULTS) + '.batch-controller.lock'):
         with lock(str(RESULTS) + '.lock'):
@@ -181,7 +184,8 @@ def run(args):
                        'initial_completed_ids': sorted(results, key=int),
                        'initial_results_sha256': hashlib.sha256(before).hexdigest(),
                        'batch_size': args.batch_size, 'rest_seconds': args.rest_seconds,
-                       'model': MODEL, 'python': args.python, 'target_order': order}, stream, indent=2)
+                       'model': MODEL, 'python': args.python, 'target_order': order,
+                        'skip_episode_ids': sorted(skipped, key=int)}, stream, indent=2)
             stream.write('\n')
             stream.flush()
             os.fsync(stream.fileno())
@@ -197,14 +201,14 @@ def run(args):
         thread.start()
         try:
             batch = 0
-            while len(results) < len(order):
+            while any(episode not in results for episode in scheduled):
                 if errors:
                     raise RuntimeError('Resource monitor failed: {}'.format(errors[0]))
                 with lock(str(RESULTS) + '.lock'):
                     current, checked = read_results(RESULTS, order)
                     if current != before:
                         raise RuntimeError('Results changed outside the batch scheduler')
-                selected = [episode for episode in order if episode not in checked][:args.batch_size]
+                selected = [episode for episode in scheduled if episode not in checked][:args.batch_size]
                 batch += 1
                 print('Batch {}: {} (completed {}/{})'.format(batch, ','.join(selected), len(results), len(order)), flush=True)
                 env = os.environ.copy()
@@ -246,7 +250,7 @@ def run(args):
                     before, results = verify_batch(RESULTS, order, before, results, selected)
                 print('Batch complete: {}/{}; results SHA-256 {}'.format(
                     len(results), len(order), hashlib.sha256(before).hexdigest()), flush=True)
-                if len(results) == len(order):
+                if not any(episode not in results for episode in scheduled):
                     break
                 print('Unloading {} and resting {} seconds'.format(MODEL, args.rest_seconds), flush=True)
                 unload_model()
@@ -255,7 +259,14 @@ def run(args):
                     if errors:
                         raise RuntimeError('Resource monitor failed: {}'.format(errors[0]))
                     time.sleep(min(1, deadline - time.monotonic()))
-            print('All 100 target episodes have valid unique records.', flush=True)
+            pending = [episode for episode in order if episode not in results]
+            if pending:
+                if not set(pending) <= skipped:
+                    raise RuntimeError('Unexpected unfinished episodes: {}'.format(','.join(pending)))
+                print('Scheduled evaluation complete: {}/{}; skipped pending IDs: {}'.format(
+                    len(results), len(order), ','.join(pending)), flush=True)
+            else:
+                print('All {} target episodes have valid unique records.'.format(len(order)), flush=True)
         finally:
             stop.set()
             thread.join(timeout=10)
@@ -265,6 +276,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--batch-size', type=int, default=10)
     parser.add_argument('--rest-seconds', type=int, default=300)
+    parser.add_argument('--skip-episode-ids', default='',
+                        help='Comma-separated target IDs to defer; existing results are preserved')
     parser.add_argument('--python', default=str(Path.home() / 'anaconda3/envs/opennav/bin/python'))
     args = parser.parse_args()
     if args.batch_size <= 0 or args.rest_seconds < 0:
