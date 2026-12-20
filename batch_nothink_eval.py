@@ -65,17 +65,34 @@ def read_results(path, targets):
     return content, load_episode_results(str(path), targets)
 
 
-def verify_batch(path, targets, before, previous, selected):
+def new_timeout_ids(path, before):
+    """Accept only timeouts recorded by the just-finished worker, not stale failures."""
+    after = path.read_bytes() if path.exists() else b''
+    if not after.startswith(before):
+        raise ValueError('API failure log changed unexpectedly')
+    appended = after[len(before):]
+    if appended and not appended.endswith(b'\n'):
+        raise ValueError('Incomplete API failure record')
+    failures = {}
+    for line in appended.splitlines():
+        if line.strip():
+            event = json.loads(line)
+            failures.setdefault(str(event['episode_id']), set()).add(event['error_type'])
+    return {episode for episode, types in failures.items() if types == {'APITimeoutError'}}
+
+
+def verify_batch(path, targets, before, previous, selected, timeout_ids=()):
     # Sync the file only after the evaluation process has exited and released its lock.
-    with open(path, 'rb') as stream:
-        os.fsync(stream.fileno())
+    if Path(path).exists():
+        with open(path, 'rb') as stream:
+            os.fsync(stream.fileno())
     after, results = read_results(path, targets)
     if not after.startswith(before):
         raise ValueError('Existing results were changed; stopping')
     new_ids = set(results) - set(previous)
     missing = set(selected) - new_ids
     unexpected = new_ids - set(selected)
-    if missing or unexpected:
+    if missing - set(timeout_ids) or unexpected:
         raise ValueError('Batch results mismatch: missing={}, unexpected={}'.format(
             sorted(missing, key=int), sorted(unexpected, key=int)))
     return after, results
@@ -200,7 +217,8 @@ def run(args):
     validate_experiment(experiment, navigation_mode, thinking, results_path)
     skipped = (resume.select_episode_ids(args.skip_episode_ids, set(order))
                if args.skip_episode_ids else set())
-    scheduled = [episode for episode in order if episode not in skipped]
+    deferred = set(skipped)
+    failure_path = results_path.parent / 'api_failures_rank0.jsonl'
     # Use a separate controller lock: the evaluation itself locks its results file.
     results_path.parent.mkdir(parents=True, exist_ok=True)
     with lock(str(results_path) + '.batch-controller.lock'):
@@ -233,7 +251,7 @@ def run(args):
         thread.start()
         try:
             batch = 0
-            while any(episode not in results for episode in scheduled):
+            while any(episode not in results and episode not in deferred for episode in order):
                 if errors:
                     raise RuntimeError('Resource monitor failed: {}'.format(errors[0]))
                 with lock(str(results_path) + '.lock'):
@@ -241,7 +259,8 @@ def run(args):
                     current, checked = read_results(results_path, order)
                     if current != before:
                         raise RuntimeError('Results changed outside the batch scheduler')
-                selected = [episode for episode in scheduled if episode not in checked][:args.batch_size]
+                    failure_before = failure_path.read_bytes() if failure_path.exists() else b''
+                selected = [episode for episode in order if episode not in checked and episode not in deferred][:args.batch_size]
                 batch += 1
                 print('Batch {}: {} (completed {}/{})'.format(batch, ','.join(selected), len(results), len(order)), flush=True)
                 env = os.environ.copy()
@@ -279,11 +298,23 @@ def run(args):
                     pass
                 else:
                     raise RuntimeError('Batch process group still exists; inspect remaining simulator processes')
+                with open(run_dir / ('batch_{:03d}.log'.format(batch)), encoding='utf-8', errors='replace') as log:
+                    if any('Stopping evaluation: local Ollama is unreachable' in line for line in log):
+                        raise RuntimeError('Local Ollama is unavailable; stopping batches')
                 with lock(str(results_path) + '.lock'):
-                    before, results = verify_batch(results_path, order, before, results, selected)
+                    timeout_ids = new_timeout_ids(failure_path, failure_before)
+                    before, results = verify_batch(results_path, order, before, results, selected, timeout_ids)
+                newly_deferred = set(selected) - set(results)
+                if newly_deferred:
+                    deferred.update(newly_deferred)
+                    with open(run_dir / 'deferred_timeouts.jsonl', 'a', encoding='utf-8') as stream:
+                        stream.write(json.dumps({'batch': batch, 'episode_ids': sorted(newly_deferred, key=int)}) + '\n')
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    print('Deferred timed-out episodes: {}'.format(','.join(sorted(newly_deferred, key=int))), flush=True)
                 print('Batch complete: {}/{}; results SHA-256 {}'.format(
                     len(results), len(order), hashlib.sha256(before).hexdigest()), flush=True)
-                if not any(episode not in results for episode in scheduled):
+                if not any(episode not in results and episode not in deferred for episode in order):
                     break
                 print('Unloading {} and resting {} seconds'.format(MODEL, args.rest_seconds), flush=True)
                 unload_model()
@@ -294,9 +325,9 @@ def run(args):
                     time.sleep(min(1, deadline - time.monotonic()))
             pending = [episode for episode in order if episode not in results]
             if pending:
-                if not set(pending) <= skipped:
+                if not set(pending) <= deferred:
                     raise RuntimeError('Unexpected unfinished episodes: {}'.format(','.join(pending)))
-                print('Scheduled evaluation complete: {}/{}; skipped pending IDs: {}'.format(
+                print('Scheduled evaluation complete: {}/{}; deferred pending IDs: {}'.format(
                     len(results), len(order), ','.join(pending)), flush=True)
             else:
                 print('All {} target episodes have valid unique records.'.format(len(order)), flush=True)
