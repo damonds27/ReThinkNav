@@ -99,6 +99,42 @@ def loop_evidence(loop_info, history):
     return {'match': loop_info, 'history_available': bool(records and records[0]['step'] == matched), 'records': records}
 
 
+def object_schema(properties):
+    return {'type': 'object', 'properties': properties,
+            'required': list(properties), 'additionalProperties': False}
+
+
+def response_schema(phase, payload):
+    string = {'type': 'string'}
+    boolean = {'type': 'boolean'}
+    if phase == 'initialize':
+        schema = object_schema({
+            'tasks': {'type': 'array', 'items': object_schema({
+                'id': {'type': 'integer'}, 'source': string, 'objective': string})},
+            'final_stop_requirement': string})
+    elif phase == 'decision':
+        ids = [task['id'] for task in payload['task_state']['tasks']]
+        waypoints = [str(candidate['id']) for candidate in payload['candidates']]
+        force_move = payload['force_move']
+        common = {
+            'progress_updates': {'type': 'array', 'items': object_schema({
+                'task_id': {'type': 'integer', 'enum': ids},
+                'status': {'type': 'string', 'enum': ['pending', 'uncertain', 'done']},
+                'evidence': string})},
+            'current_objective': string, 'reason': string}
+        move = object_schema(dict(common, next_waypoint={'type': 'string', 'enum': waypoints},
+                                  stop_requested={'type': 'boolean', 'enum': [False]}))
+        stop = object_schema(dict(common, next_waypoint={'type': 'null'},
+                                  stop_requested={'type': 'boolean', 'enum': [True]}))
+        schema = move if force_move else {'anyOf': [move, stop]}
+    elif phase == 'confirm':
+        schema = object_schema({'confirm_stop': boolean, 'reason': string})
+    else:
+        raise ValueError('unknown joint phase')
+    return {'type': 'json_schema', 'json_schema': {
+        'name': 'joint_' + phase, 'strict': True, 'schema': schema}}
+
+
 class JointNavigator:
     def __init__(self, client, event_log, prompts):
         self.client, self.event_log, self.prompts = client, event_log, prompts
@@ -109,7 +145,8 @@ class JointNavigator:
             before = len(self.client.request_stats)
             event = {'episode_id': str(episode), 'step': step, 'phase': phase, 'format_attempt': attempt}
             try:
-                response = self.client.gpt_infer(self.prompts[phase], json.dumps(payload, ensure_ascii=False), images=images)
+                response = self.client.gpt_infer(self.prompts[phase], json.dumps(payload, ensure_ascii=False), images=images,
+                                                 response_format=response_schema(phase, payload))
                 event['response'] = response
                 result = validator(json_object(response))
                 event.update(success=True, error=None)
