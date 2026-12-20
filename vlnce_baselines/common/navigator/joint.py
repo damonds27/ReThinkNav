@@ -39,6 +39,10 @@ def parse_instruction(instruction, value):
             for index in range(start, start + len(source)):
                 covered[index] = True
         seen.add(task['id'])
+    # The separately validated stop requirement also covers original text.
+    for match in re.finditer(re.escape(stop), instruction):
+        for index in range(match.start(), match.end()):
+            covered[index] = True
     if any(char.isalnum() and not covered[i] for i, char in enumerate(instruction)):
         raise ValueError('source spans omit instruction text')
     return {'instruction': instruction, 'final_stop_requirement': stop,
