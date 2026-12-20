@@ -45,10 +45,16 @@ class JointTests(unittest.TestCase):
     def test_instruction_coverage_and_untraceable_span(self):
         self.assertEqual(self.state['instruction'], self.instruction)
         self.assertEqual(self.state['tasks'][0]['status'], 'pending')
-        for bad in ({'tasks': self.parsed['tasks'][:1], 'final_stop_requirement': 'Stop by table.'},
-                    dict(self.parsed, final_stop_requirement='invented')):
-            with self.assertRaises(ValueError):
-                joint.parse_instruction(self.instruction, bad)
+        partial = dict(self.parsed, tasks=self.parsed['tasks'][:1])
+        state = joint.parse_instruction(self.instruction, partial)
+        self.assertEqual(state['uncovered_instruction_tokens'], ['Turn', 'right.'])
+        self.assertEqual(state['instruction'], self.instruction)
+        separate = dict(self.parsed, tasks=self.parsed['tasks'][:2])
+        self.assertEqual(joint.parse_instruction(self.instruction, separate)['uncovered_instruction_tokens'], [])
+        with self.assertRaises(ValueError):
+            joint.parse_instruction(self.instruction, dict(self.parsed, final_stop_requirement='invented'))
+        with self.assertRaises(ValueError):
+            joint.parse_instruction(self.instruction, dict(self.parsed, tasks=[dict(self.parsed['tasks'][0], source='invented')]))
 
     def test_separate_stop_requirement_counts_toward_coverage(self):
         parsed = dict(self.parsed, tasks=self.parsed['tasks'][:2])
