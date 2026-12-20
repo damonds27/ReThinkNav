@@ -64,6 +64,7 @@ def main():
     parser.add_argument("--timeout-fallback-seed", type=int, default=0,
                         help="Independent seed for timeout fallback")
     parser.add_argument("--thinking", action="store_true", help="Enable model reasoning")
+    parser.add_argument("--navigation-video-fps", type=int, choices=range(1, 61), metavar="1..60", default=0, help="Encode episode video on completion (default: disabled)")
     parser.add_argument("--save-trajectories", action="store_true",
                         help="Export metric trajectories and final pose for offline plots")
     args = parser.parse_args()
@@ -77,7 +78,7 @@ def run_exp(exp_name: str, exp_config: str,
             llm: str = None, api_key: str = None, target_episode_ids: int = 181,
             resume_episode_ids: str = "", timeout_fallback: bool = False,
             timeout_fallback_seed: int = 0, thinking: bool = False,
-            save_trajectories: bool = False) -> None:
+            save_trajectories: bool = False, navigation_video_fps: int = 0) -> None:
     git_snapshot = git_run_snapshot()
     config = get_config(exp_config, opts)
     config.defrost()
@@ -100,6 +101,7 @@ def run_exp(exp_name: str, exp_config: str,
     config.VIDEO_DIR = os.path.join(config.ARTIFACT_DIR, "videos")
     config.TENSORBOARD_DIR = os.path.join(config.ARTIFACT_DIR, "tensorboard")
     config.THINKING = thinking
+    config.NAVIGATION_VIDEO_FPS = navigation_video_fps
     config.SAVE_TRAJECTORIES = save_trajectories
     config.TASK_CONFIG.SEED = 0
 

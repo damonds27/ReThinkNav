@@ -918,6 +918,14 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                             nav_logger.warning("Trajectory export failed for episode %s: %s", ep_id, exc)
                     with open(realtime_fname, "a") as f:
                         f.write(json.dumps(result_record) + "\n")
+                    if config.get("NAVIGATION_VIDEO_FPS", 0):
+                        import subprocess
+                        try:
+                            subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "visualization", "trajectory.py"),
+                                            "--exp-name", config.EXPERIMENT_NAME, "--episode-id", str(current_episodes[i].episode_id),
+                                            "--video", "--fps", str(config.NAVIGATION_VIDEO_FPS)], check=True)
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            nav_logger.warning("Video export failed for episode %s: %s", current_episodes[i].episode_id, exc)
                     stats_episodes[current_episodes[i].episode_id] = metric
                     restored[str(current_episodes[i].episode_id)] = metric
                         

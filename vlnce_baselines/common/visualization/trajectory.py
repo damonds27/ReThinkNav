@@ -274,7 +274,11 @@ def main(argv=None):
     parser.add_argument("--gt", help="Override GT JSON or JSON.GZ path (historical caches)")
     parser.add_argument("--resolution", type=int, default=1024)
     parser.add_argument("--annotate-steps", action="store_true", help="Number historical decision poses")
+    parser.add_argument("--video", action="store_true")
+    parser.add_argument("--fps", type=int, default=2, choices=range(1, 61), metavar="1..60")
     args = parser.parse_args(argv)
+    if args.video and len(args.exp_name) != 1:
+        parser.error("Video requires one experiment")
     if args.resolution < 64 or args.resolution > 4096:
         parser.error("--resolution must be between 64 and 4096")
     results = [read_results(args.logs_dir, exp) for exp in args.exp_name]
@@ -293,8 +297,22 @@ def main(argv=None):
                     raise ValueError("Comparison episodes differ in scene, instruction, or start/goal")
             navmesh = navmesh_for(first["episode"]["scene_id"], args.scenes_dir)
             grid, lower, upper = load_map(navmesh, first["start"][1], args.resolution)
-            output = output_root / component(episode_id)
-            render(panels, grid, lower, upper, output, episode_id, args.annotate_steps)
+            output = (output_root / first["run"] if len(panels) == 1 else
+                      Path(args.output_dir) / "comparison" / output_root.name / "__vs__".join(p["run"] for p in panels))
+            output = output / ("episode_" + component(episode_id))
+            if output.exists():
+                raise ValueError("Output already exists: %s" % output)
+            import tempfile
+            output.parent.mkdir(parents=True, exist_ok=True)
+            destination = output
+            with tempfile.TemporaryDirectory(dir=output.parent) as staging:
+                output = Path(staging) / "episode"
+                render(panels, grid, lower, upper, output, episode_id, args.annotate_steps)
+                if args.video:
+                    from navigation_video import write_video
+                    write_video(first, episode_id, grid, lower, upper, output, args, project, navmesh)
+                output.rename(destination)
+            output = destination
             print("Saved %s" % output)
         except (OSError, KeyError, ValueError, RuntimeError, ImportError) as error:
             print("Episode %s: %s" % (episode_id, error))
