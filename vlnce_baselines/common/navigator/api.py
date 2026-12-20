@@ -120,7 +120,7 @@ class llmClient:
             "total_tokens": total_tokens,
         })
 
-    def gpt_infer(self, system_prompt, user_prompt, num_output=1, images=None):
+    def gpt_infer(self, system_prompt, user_prompt, num_output=1, images=None, response_format=None):
         self.last_attempt_count = 0
         if images:
             user_content = [{"type": "text", "text": user_prompt}]
@@ -139,6 +139,8 @@ class llmClient:
 
         request_params = {"model": self.model, "messages": messages}
         request_params.update(model_request_settings(self.model, self.thinking))
+        if response_format is not None:
+            request_params['response_format'] = response_format
 
         if num_output == 1:
             request_started_at = time.perf_counter()
