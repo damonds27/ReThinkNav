@@ -1,0 +1,107 @@
+"""Joint mode validation and request sequencing without Habitat or Ollama."""
+import importlib.util
+import json
+from pathlib import Path
+import unittest
+
+path = Path(__file__).resolve().parents[1] / 'vlnce_baselines/common/navigator/joint.py'
+spec = importlib.util.spec_from_file_location('joint', path)
+joint = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(joint)
+
+
+class FakeClient:
+    def __init__(self, responses):
+        self.responses = iter(responses)
+        self.request_stats = []
+        self.last_attempt_count = 1
+        self.inputs = []
+
+    def gpt_infer(self, system, user, images=None):
+        self.inputs.append((system, json.loads(user), images))
+        response = next(self.responses)
+        self.request_stats.append({'elapsed_seconds': 1, 'total_tokens': 5})
+        return response if isinstance(response, str) else json.dumps(response)
+
+
+class JointTests(unittest.TestCase):
+    def setUp(self):
+        self.instruction = 'Pass the sofa. Turn right. Stop by table.'
+        self.parsed = {'tasks': [{'id': 0, 'source': 'Pass the sofa.', 'objective': 'pass the sofa'},
+                                 {'id': 1, 'source': 'Turn right.', 'objective': 'turn right after sofa'},
+                                 {'id': 2, 'source': 'Stop by table.', 'objective': 'stop by table'}],
+                       'final_stop_requirement': 'Stop by table.'}
+        self.state = joint.parse_instruction(self.instruction, self.parsed)
+        self.candidates = {'0': {'angle': 0., 'distance': 1.}, '3': {'angle': 1., 'distance': 2.}}
+        self.images = {'0': 'view0', '3': 'view3'}
+        self.move = {'progress_updates': [{'task_id': 0, 'status': 'done', 'evidence': 'passed'}],
+                     'current_objective': 'turn', 'next_waypoint': '3', 'stop_requested': False, 'reason': 'right'}
+
+    def test_fenced_json_is_accepted_and_extra_prose_rejected(self):
+        self.assertEqual(joint.json_object('```json\n{"value": 1}\n```'), {"value": 1})
+        with self.assertRaises(ValueError):
+            joint.json_object('text {"value": 1}')
+
+    def test_instruction_coverage_and_untraceable_span(self):
+        self.assertEqual(self.state['instruction'], self.instruction)
+        self.assertEqual(self.state['tasks'][0]['status'], 'pending')
+        for bad in ({'tasks': self.parsed['tasks'][:1], 'final_stop_requirement': 'Stop by table.'},
+                    dict(self.parsed, final_stop_requirement='invented')):
+            with self.assertRaises(ValueError):
+                joint.parse_instruction(self.instruction, bad)
+
+    def test_updates_are_isolated_and_can_be_corrected(self):
+        updated, changes = joint.apply_updates(self.state, self.move['progress_updates'])
+        corrected, _ = joint.apply_updates(updated, [{'task_id': 0, 'status': 'uncertain', 'evidence': 'contradiction'}])
+        self.assertEqual(self.state['tasks'][0]['status'], 'pending')
+        self.assertEqual(corrected['tasks'][0]['status'], 'uncertain')
+        self.assertEqual(changes[0]['previous_status'], 'pending')
+
+    def test_invalid_json_and_waypoint_then_bounded_failure(self):
+        for responses in (['not json', self.move], [dict(self.move, next_waypoint='5'), self.move]):
+            events = []
+            client = FakeClient(responses)
+            nav = joint.JointNavigator(client, events.append, {'decision': 'prompt'})
+            value = nav.decide(self.state, [], self.candidates, self.images, [], None, 7, 0)
+            self.assertEqual(value['next_waypoint'], '3')
+            self.assertEqual([x['success'] for x in events], [False, True])
+            self.assertEqual(client.inputs[-1][2], ['view0', 'view3'])
+        client = FakeClient(['bad', 'bad'])
+        nav = joint.JointNavigator(client, lambda e: None, {'decision': 'prompt'})
+        with self.assertRaises(joint.JointError):
+            nav.decide(self.state, [], self.candidates, self.images, [], None, 7, 0)
+
+    def test_confirmation_and_rejected_stop_requires_new_move(self):
+        events = []
+        client = FakeClient([{'confirm_stop': True, 'reason': 'visible'}, {'confirm_stop': False, 'reason': 'unclear'}])
+        nav = joint.JointNavigator(client, events.append, {'confirm': 'prompt'})
+        self.assertTrue(nav.confirm(self.state, [], self.candidates, self.images, 7, 1)['confirm_stop'])
+        self.assertFalse(nav.confirm(self.state, [], self.candidates, self.images, 7, 1)['confirm_stop'])
+        with self.assertRaises(ValueError):
+            joint.validate_decision(dict(self.move, stop_requested=True), self.state, self.candidates, force_move=True)
+
+    def test_real_smoke_execution_records_follow_decisions(self):
+        root = Path(__file__).resolve().parents[1]
+        files = list((root / 'logs/experiment_artifacts/VL-joint-smoke-episode7-v2').glob('*/joint_events.jsonl'))
+        if not files:
+            self.skipTest('Local smoke results unavailable')
+        events = [json.loads(line) for line in files[0].read_text().splitlines()]
+        decisions = {event['step']: event['decision'] for event in events if event['phase'] == 'decision_result'}
+        executions = [event['record'] for event in events if event['phase'] == 'execution']
+        self.assertTrue(executions)
+        for record in executions:
+            self.assertEqual(record['selected_waypoint'], str(decisions[record['step']]['next_waypoint']))
+            self.assertEqual(record['execution_status'], 'environment_step_returned')
+            self.assertEqual(len(record['position_before']), 3)
+            self.assertEqual(len(record['position_after']), 3)
+
+    def test_loop_evidence_and_duplicate_updates(self):
+        self.assertFalse(joint.loop_evidence({'matched_step': 2}, [])['history_available'])
+        history = [{'step': 2, 'position_after': [1, 2, 3], 'execution_status': 'environment_step_returned'}]
+        self.assertEqual(joint.loop_evidence({'matched_step': 2}, history)['records'], history)
+        with self.assertRaises(ValueError):
+            joint.validate_decision(dict(self.move, progress_updates=self.move['progress_updates'] * 2), self.state, self.candidates)
+
+
+if __name__ == '__main__':
+    unittest.main()
