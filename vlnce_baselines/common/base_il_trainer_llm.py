@@ -475,10 +475,15 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         expected_count = os.environ.get("RETHINK_RESUME_COUNT")
         if expected_count is not None and int(expected_count) != resume_count:
             raise ValueError(f"Expected {expected_count} records in {results_path}, got {resume_count}")
+        pending_selected = selected_ids - set(restored)
+        if not pending_selected:
+            logger.info('No pending selected episodes; no simulator started')
+            return
         envs = construct_envs(
             config, get_env_class(config.ENV_NAME),
             auto_reset_done=False,
-            episodes_allowed=self.traj
+            episodes_allowed=[ep.episode_id for ep in dataset.episodes
+                              if str(ep.episode_id) in pending_selected]
         ) 
 
         self._eval_envs = envs
@@ -630,7 +635,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             with open(os.path.join(config.RESULTS_DIR, "timeout_fallback_events_rank0.jsonl"), "a") as stream:
                 stream.write(json.dumps(event) + "\n")
         start_episode = envs.current_episodes()[0].episode_id if envs.num_envs > 0 else None
-        while envs.num_envs > 0 and (len(visited) < len(target_ids) or current_step > 0):
+        while envs.num_envs > 0 and (not pending_selected.issubset(visited) or current_step > 0):
             ep = envs.current_episodes()[0].episode_id
             if current_step == 0:
                 action = episode_action(ep, target_ids, restored, visited, selected_ids)
@@ -1021,6 +1026,10 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     stats_episodes[current_episodes[i].episode_id] = metric
                     restored[str(current_episodes[i].episode_id)] = metric
                         
+                    if pending_selected.issubset(visited):
+                        if pbar is not None:
+                            pbar.update()
+                        break
                     observations[i] = envs.reset_at(i)[0]
                     instruction, images_list = self.generate_input_without_delete(observations[i],current_step, envs.current_episodes()[0].episode_id)
                     if config.use_pbar:
@@ -1033,6 +1042,8 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                                 time=round(time.time() - start_time),
                             )
                         )
+                if current_step == 0 and pending_selected.issubset(visited):
+                    break
                 observations = extract_instruction_tokens(
                     observations,
                     self.config.TASK_CONFIG.TASK.INSTRUCTION_SENSOR_UUID,
@@ -1080,6 +1091,8 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     pbar.update()
                 current_step, nav_history, last_estimation, movements = 0, [], None, []
                 min_step_length, error_number = 6, 0
+                if pending_selected.issubset(visited):
+                    break
                 observations[0] = envs.reset_at(0)[0]
                 needs_refresh = True
                 continue
