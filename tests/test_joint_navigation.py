@@ -50,6 +50,12 @@ class JointTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 joint.parse_instruction(self.instruction, bad)
 
+    def test_separate_stop_requirement_counts_toward_coverage(self):
+        parsed = dict(self.parsed, tasks=self.parsed['tasks'][:2])
+        state = joint.parse_instruction(self.instruction, parsed)
+        self.assertEqual(state['final_stop_requirement'], 'Stop by table.')
+        self.assertEqual(len(state['tasks']), 2)
+
     def test_updates_are_isolated_and_can_be_corrected(self):
         updated, changes = joint.apply_updates(self.state, self.move['progress_updates'])
         corrected, _ = joint.apply_updates(updated, [{'task_id': 0, 'status': 'uncertain', 'evidence': 'contradiction'}])
