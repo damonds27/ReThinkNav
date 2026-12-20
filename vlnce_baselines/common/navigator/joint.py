@@ -1,5 +1,6 @@
 """Structured joint navigation decisions, with no Habitat dependency."""
 import json
+import math
 import re
 import time
 from copy import deepcopy
@@ -7,6 +8,32 @@ from copy import deepcopy
 
 class JointError(Exception):
     """Invalid decisions remain pending rather than producing an evaluation."""
+
+
+def sensor_view(key):
+    """Map rgb/depth and their degree-suffixed sensor UUIDs independently of dict order."""
+    suffix = key.partition('_')[2]
+    return str(round(float(suffix or 0) / 30) % 12)
+
+
+def joint_waypoints(angles, distances, views):
+    """Keep each predictor action, including multiple actions sharing one camera."""
+    if len(angles) != len(distances):
+        raise JointError('Mismatched waypoint angles and distances')
+    candidates, images = {}, {}
+    for index, (angle, distance) in enumerate(zip(angles, distances)):
+        # Match Policy_ViewSelection's 120 clockwise bins, including 15-degree ties.
+        clockwise = round(-math.degrees(angle) / 3) % 120
+        view = (-((clockwise + 5) // 10)) % 12
+        turn = round((math.degrees(angle) + 180) % 360 - 180, 3)
+        direction = ('forward' if turn == 0 else 'backward' if abs(turn) == 180
+                     else 'left' if turn > 0 else 'right')
+        key = str(index)
+        candidates[key] = dict(angle=float(angle), distance=float(distance),
+                               turn_deg=turn, direction=direction, view_id=view,
+                               camera_deg=(view * 30 + 180) % 360 - 180)
+        images[key] = views[str(view)]['rgb']
+    return candidates, images
 
 
 def json_object(text):
@@ -169,11 +196,23 @@ class JointNavigator:
 
     def decide(self, state, history, candidates, images, movement, loop, episode, step, force_move=False):
         ordered = sorted(candidates, key=int)
+        # A camera may show several distinct actions. Send its pixels only once.
+        view_numbers, unique_images, mapping = {}, [], []
+        for key in ordered:
+            view = candidates[key].get('view_id', key)
+            if view not in view_numbers:
+                unique_images.append(images[key])
+                view_numbers[view] = len(unique_images)
+            mapping.append({'image': view_numbers[view], 'waypoint': key})
         payload = {'instruction': state['instruction'], 'task_state': state, 'history': history,
+                   'geometry': ('Waypoint IDs are local to this step, not directions. Angle is in radians '
+                                'counterclockwise from forward. turn_deg is the exact signed turn in degrees '
+                                '(positive left, negative right, zero forward). Distance is in meters. '
+                                'camera_deg is the image center, not the action. Multiple actions may share a view.'),
                    'relative_movements': movement, 'candidates': [dict(id=x, **candidates[x]) for x in ordered],
-                   'image_mapping': [{'image': i + 1, 'waypoint': x} for i, x in enumerate(ordered)],
+                   'image_mapping': mapping,
                    'loop_evidence': loop, 'force_move': force_move}
-        return self.request('decision', payload, [images[x] for x in ordered],
+        return self.request('decision', payload, unique_images,
                             lambda result: validate_decision(result, state, candidates, force_move), episode, step)
 
     def confirm(self, state, history, candidates, images, episode, step):
