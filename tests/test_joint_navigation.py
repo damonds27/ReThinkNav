@@ -17,8 +17,8 @@ class FakeClient:
         self.last_attempt_count = 1
         self.inputs = []
 
-    def gpt_infer(self, system, user, images=None):
-        self.inputs.append((system, json.loads(user), images))
+    def gpt_infer(self, system, user, images=None, response_format=None):
+        self.inputs.append((system, json.loads(user), images, response_format))
         response = next(self.responses)
         self.request_stats.append({'elapsed_seconds': 1, 'total_tokens': 5})
         return response if isinstance(response, str) else json.dumps(response)
@@ -106,6 +106,15 @@ class JointTests(unittest.TestCase):
             self.assertEqual(record['execution_status'], 'environment_step_returned')
             self.assertEqual(len(record['position_before']), 3)
             self.assertEqual(len(record['position_after']), 3)
+
+    def test_dynamic_schema(self):
+        payload = {'task_state': self.state, 'candidates': [{'id': '3'}], 'force_move': True}
+        schema = joint.response_schema('decision', payload)['json_schema']['schema']
+        self.assertEqual(schema['properties']['next_waypoint']['enum'], ['3'])
+        self.assertEqual(schema['properties']['stop_requested']['enum'], [False])
+        self.assertEqual(schema['properties']['progress_updates']['items']['properties']['task_id']['enum'], [0, 1, 2])
+        payload['force_move'] = False
+        self.assertEqual(len(joint.response_schema('decision', payload)['json_schema']['schema']['anyOf']), 2)
 
     def test_loop_evidence_and_duplicate_updates(self):
         self.assertFalse(joint.loop_evidence({'matched_step': 2}, [])['history_available'])
