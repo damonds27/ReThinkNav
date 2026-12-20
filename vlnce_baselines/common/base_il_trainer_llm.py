@@ -413,6 +413,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             "api": {"timeout_seconds_per_attempt": REQUEST_TIMEOUT_SECONDS,
                     "maximum_attempts": MAX_REQUEST_ATTEMPTS, "sdk_retries": 0},
             "fallback": {"enabled": fallback_enabled, "seed": fallback_seed},
+            "save_trajectories": bool(config.get("SAVE_TRAJECTORIES", False)),
             "seeds": {"task": config.TASK_CONFIG.SEED},
             "runtime": {"cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
                         "num_environments": config.NUM_ENVIRONMENTS,
@@ -903,6 +904,18 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                         mixed_results = True
                         nav_logger.info("Episode %s timeout fallback count: %s; post-move history timeouts: %s",
                                         ep_id, fallback_count, history_timeout_count)
+                    if config.get("SAVE_TRAJECTORIES", False):
+                        # Capture the metric path and observed final pose before reset.
+                        # Export must not alter navigation or metric calculations.
+                        try:
+                            from vlnce_baselines.common.visualization.trajectory import save_episode_trajectory
+                            terminal = envs.call_at(i, "get_agent_info", {})["position"]
+                            path_source = ("metric_current_path" if "current_path" in envs.current_episodes()[i].info
+                                           else "metric_position_measure")
+                            save_episode_trajectory(config.ARTIFACT_DIR, ep_id, act_con_path,
+                                                    gt_con_path, terminal, metric, path_source)
+                        except Exception as exc:
+                            nav_logger.warning("Trajectory export failed for episode %s: %s", ep_id, exc)
                     with open(realtime_fname, "a") as f:
                         f.write(json.dumps(result_record) + "\n")
                     stats_episodes[current_episodes[i].episode_id] = metric

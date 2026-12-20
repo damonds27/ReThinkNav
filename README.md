@@ -123,6 +123,39 @@ DATASET:
 ```
 
 
+## Offline trajectory visualization
+
+From the repository root in the Habitat 0.1.7 evaluation environment (with matplotlib installed):
+
+```bash
+python -m vlnce_baselines.common.visualization.trajectory --exp-name VL-think-batch-100 --episode-id 7
+python -m vlnce_baselines.common.visualization.trajectory --exp-name VL-think-batch-100 VL-nothink-batch-100-retry --episode-id 7
+```
+
+Use `--all` instead of `--episode-id` to draw all common completed episodes,
+or `--annotate-steps` to number historical decision poses. Default output:
+`logs/visualizations/<experiment or comparison>/<episode>/`, containing 300-DPI PNG,
+PDF (vector paths/text over a raster occupancy map), and source/run metadata.
+The tool loads the scene's existing .navmesh with Habitat PathFinder; no new
+navigation inference, Ollama or model API is required. Run it on the evaluation
+machine (same timezone for matching run timestamps). Override `--scenes-dir`,
+`--dataset` or `--gt` if the local layout differs.
+
+Historical runs use the completed JSONL record, matching run manifest and
+`cache/*/<episode_id>_position.json`. Those are decision-time poses and do not
+guarantee the full executed path or terminal pose; plots label them accordingly
+and reject missing/ambiguous data instead of borrowing an older run. GT is the
+dataset's `locations` used for nDTW, not the geometric shortest path. The map
+is a start-floor slice; cross-level projections are explicitly flagged.
+
+For future direct evaluations, pass `--save-trajectories` before config overrides
+to save the metric paths and independently observed final pose in
+`logs/experiment_artifacts/<experiment>/<run>/trajectories/<episode_id>.json`.
+This flag is optional; it changes no navigation decisions or metric computations.
+The renderer reuses the Habitat top-down mapping pattern also used by
+[SmartWay-Code](https://github.com/sxyxs/SmartWay-Code), but exports static
+comparison figures rather than navigation videos.
+
 ## 🙏 Acknowledgements
 
 We acknowledge that some parts of our code are adapted from existing open-source projects. Specifically, we reference the following repositories: **[Open-Nav](https://github.com/YanyuanQiao/Open-Nav)**, **[DiscussNav](https://github.com/LYX0501/DiscussNav)**, **[Discrete-Continuous-VLN](https://github.com/YicongHong/Discrete-Continuous-VLN)**, **[SpatialBot](https://github.com/BAAI-DCAI/SpatialBot)**, **[RAM](https://github.com/xinyu1205/recognize-anything)**
