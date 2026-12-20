@@ -43,9 +43,12 @@ def parse_instruction(instruction, value):
     for match in re.finditer(re.escape(stop), instruction):
         for index in range(match.start(), match.end()):
             covered[index] = True
-    if any(char.isalnum() and not covered[i] for i, char in enumerate(instruction)):
-        raise ValueError('source spans omit instruction text')
+    # Preserve omitted original text as explicit context instead of aborting navigation.
+    uncovered = [m.group() for m in re.finditer(r'\S+', instruction)
+                 if any(instruction[i].isalnum() and not covered[i]
+                        for i in range(m.start(), m.end()))]
     return {'instruction': instruction, 'final_stop_requirement': stop,
+            'uncovered_instruction_tokens': uncovered,
             'tasks': [dict(id=t['id'], source=t['source'], objective=t['objective'], status='pending', evidence=None)
                       for t in tasks]}
 
