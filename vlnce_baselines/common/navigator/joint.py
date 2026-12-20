@@ -14,7 +14,13 @@ def json_object(text):
     fenced = re.fullmatch(r'```(?:json)?\s*([\s\S]*?)\s*```', cleaned, flags=re.IGNORECASE)
     if fenced:
         cleaned = fenced.group(1)
-    value = json.loads(cleaned)
+    try:
+        value = json.loads(cleaned)
+    except json.JSONDecodeError:
+        # Recover only redundant trailing closing braces after a complete object.
+        value, end = json.JSONDecoder().raw_decode(cleaned)
+        if not re.fullmatch(r'\s*}\s*', cleaned[end:]):
+            raise
     if not isinstance(value, dict):
         raise ValueError('expected JSON object')
     return value
