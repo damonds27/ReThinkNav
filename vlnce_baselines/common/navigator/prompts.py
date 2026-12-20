@@ -241,3 +241,8 @@ COMPLETION_REFORMAT = {
     ),
     "user": "Extract the completion status from the prior assessment below.\n\n<prior_assessment>\n{}\n</prior_assessment>",
 }
+
+# Joint mode is opt-in and does not alter the baseline prompts.
+JOINT_PARSE = """Parse the entire navigation instruction into ordered requirements. Preserve all instruction text in source spans, with no invented requirements. Return only JSON: {"tasks":[{"id":0,"source":"exact substring","objective":"intent, landmarks, spatial and temporal context and completion condition"}],"final_stop_requirement":"exact substring"}. Use unique integer IDs, retain all original words across the source spans, and do not infer missing facts."""
+JOINT_DECISION = """You are navigating using candidate waypoints. Review the full instruction, task state, actual history, relative movements, current views and any loop evidence. Return only JSON: {"progress_updates":[{"task_id":0,"status":"pending|uncertain|done","evidence":"observation and rationale"}],"current_objective":"...","next_waypoint":"candidate ID or null","stop_requested":false,"reason":"..."}. Progress is an uncertain model judgment and may be corrected. Only choose a current candidate. When asked to move after a rejected stop, stop_requested must be false. Image order is explicitly mapped in the input."""
+JOINT_CONFIRM = """Independently check whether the instruction's final stopping requirement is satisfied from current observations and execution history. Do not assume model task status is verified. Return only JSON: {"confirm_stop":true,"reason":"brief evidence or uncertainty"}."""

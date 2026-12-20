@@ -28,6 +28,8 @@ from vlnce_baselines.common.episode_resume import (
     write_experiment_manifest,
 )
 from vlnce_baselines.common.timeout_fallback import episode_rng, choose_waypoint, append_timeout_history
+from vlnce_baselines.common.navigator.joint import JointNavigator, JointError, apply_updates, loop_evidence
+from vlnce_baselines.common.navigator.prompts import JOINT_PARSE, JOINT_DECISION, JOINT_CONFIRM
 from habitat_baselines.common.base_il_trainer import BaseILTrainer
 from habitat_baselines.common.baseline_registry import baseline_registry
 from habitat_baselines.common.environments import get_env_class
@@ -374,7 +376,10 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         if len(target_ids) != len(dataset.episodes) or len(target_ids) != 100:
             raise ValueError("Expected 100 unique target episodes in the configured dataset")
         selected_ids = select_episode_ids(config.get("RESUME_EPISODE_IDS", ""), target_ids)
+        joint_mode = config.get("NAVIGATION_MODE", "baseline") == "joint"
         fallback_enabled = config.get("TIMEOUT_FALLBACK", False)
+        if joint_mode and fallback_enabled:
+            raise ValueError("Joint mode does not support timeout fallback; failed episodes remain pending")
         fallback_seed = config.get("TIMEOUT_FALLBACK_SEED", 0)
         from vlnce_baselines.common.navigator.api import (
             model_request_settings, REQUEST_TIMEOUT_SECONDS, MAX_REQUEST_ATTEMPTS,
@@ -422,6 +427,23 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                       "artifact_dir": os.path.abspath(config.ARTIFACT_DIR),
                       "running_log": os.path.abspath(os.path.join("logs", "running_log", config.LOG_FILE))},
         }
+        manifest["navigation"]["mode"] = "joint" if joint_mode else "baseline"
+        if joint_mode:
+            manifest["navigation"].update(prediction="joint structured decision", completion_reformat=None,
+                                          history="full structured episode history", format_attempts=2,
+                                          stop_confirmation=True, loop_recovery="joint decision context")
+        # Existing runs of an experiment must use the same navigation mode,
+        # including runs that failed before creating their first result.
+        experiment_artifacts = os.path.dirname(config.ARTIFACT_DIR)
+        if os.path.isdir(experiment_artifacts):
+            for previous in os.scandir(experiment_artifacts):
+                previous_manifest = os.path.join(previous.path, "run_manifest.json")
+                if previous.is_dir() and os.path.isfile(previous_manifest):
+                    with open(previous_manifest, encoding="utf-8") as stream:
+                        old_manifest = json.load(stream)
+                    old_mode = old_manifest.get("navigation", {}).get("mode", "baseline")
+                    if old_mode != ("joint" if joint_mode else "baseline"):
+                        raise ValueError("Experiment name is already used by another navigation mode")
         manifest_path = write_experiment_manifest(config.ARTIFACT_DIR, manifest)
         logger.info("Experiment manifest: %s", manifest_path)
         results_path = os.path.join(config.RESULTS_DIR, "realtime_stats_rank0.jsonl")
@@ -432,6 +454,15 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         except BlockingIOError:
             results_lock.close()
             raise RuntimeError(f"Another evaluation is using {results_path}")
+        if os.path.exists(results_path):
+            with open(results_path, encoding="utf-8") as stream:
+                for line in stream:
+                    if not line.strip():
+                        continue
+                    record = json.loads(line)
+                    record_joint = record.get("provenance", {}).get("navigation_mode") == "joint"
+                    if record_joint != joint_mode:
+                        raise ValueError("Cannot mix baseline and joint results in one experiment")
         restored = load_episode_results(results_path, target_ids)
         mixed_results = False
         if os.path.exists(results_path):
@@ -541,6 +572,16 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         
         navigator = ReThinkNav(self.device, config.LLM, config.API_KEY, thinking=config.THINKING)
 
+        joint_state = None
+        joint_history = []
+        def joint_event(event):
+            event.update(run_timestamp=config.RUN_TIMESTAMP, timestamp=time.time())
+            with open(os.path.join(config.ARTIFACT_DIR, "joint_events.jsonl"), "a", encoding="utf-8") as stream:
+                stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+        joint_navigator = (JointNavigator(navigator.llm, joint_event,
+                           {"initialize": JOINT_PARSE, "decision": JOINT_DECISION, "confirm": JOINT_CONFIRM})
+                           if joint_mode else None)
+
         # Per-step navigation and LLM telemetry.
         os.makedirs("logs", exist_ok=True)
         step_stats_path = os.path.join(
@@ -599,6 +640,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     observations[0] = envs.reset_at(0)[0]
                     needs_refresh = True
                     continue
+                joint_state, joint_history = None, []
                 last_estimation, movements, min_step_length = None, [], 6
                 nav_history, error_number = [], 0
                 score, pred_vp = None, None
@@ -635,21 +677,27 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             current_heading = agent_state['heading']
             api_stage = "navigation"
             try:
-                if instruction not in actions_cache.keys():
-                    api_stage = "get_actions"
-                    api_started_at = time.perf_counter()
-                    actions = navigator.get_actions(instruction)
-                    api_stage = "get_landmarks"
-                    api_started_at = time.perf_counter()
-                    landmarks = navigator.get_landmarks(actions)
-                    actions_cache[instruction] = {"actions": actions, "landmarks": landmarks}
-                    with open(actions_cache_path, "w", encoding="utf-8") as f2:
-                        json.dump(actions_cache, f2, indent=2)
+                if joint_mode:
+                    if joint_state is None:
+                        api_stage = "joint_initialize"
+                        joint_state = joint_navigator.initialize(instruction, ep)
+                        joint_event(dict(episode_id=str(ep), step=current_step, phase="task_state_initialized", state=joint_state))
                 else:
-                    actions = actions_cache[instruction]["actions"]
-                    landmarks = actions_cache[instruction]["landmarks"]
-                nav_logger.info("Actions: "+actions)
-                nav_logger.info("Landmarks: " + landmarks)
+                    if instruction not in actions_cache.keys():
+                        api_stage = "get_actions"
+                        api_started_at = time.perf_counter()
+                        actions = navigator.get_actions(instruction)
+                        api_stage = "get_landmarks"
+                        api_started_at = time.perf_counter()
+                        landmarks = navigator.get_landmarks(actions)
+                        actions_cache[instruction] = {"actions": actions, "landmarks": landmarks}
+                        with open(actions_cache_path, "w", encoding="utf-8") as f2:
+                            json.dump(actions_cache, f2, indent=2)
+                    else:
+                        actions = actions_cache[instruction]["actions"]
+                        landmarks = actions_cache[instruction]["landmarks"]
+                    nav_logger.info("Actions: "+actions)
+                    nav_logger.info("Landmarks: " + landmarks)
                 max_step_length = 20
                 nav_logger.info(f"Max step length: {max_step_length}")
                 stop_flag = False
@@ -676,7 +724,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     nav_logger.error("No waypoint candidates at episode %s step %s; stopping with episode pending", ep, current_step)
                     raise RuntimeError("No waypoint candidates; episode remains pending")
                 nav_logger.info("========== Review History ==========")
-                history_traj = navigator.review_history(nav_logger, nav_history) if len(nav_history) > 0 else "Step 0 start position. "
+                history_traj = (navigator.review_history(nav_logger, nav_history) if len(nav_history) > 0 else "Step 0 start position. ") if not joint_mode else ""
                 detect_flag = False
 
                 position_file = os.path.join(cache_dir, f"{current_episodes[0].episode_id}_position.json")
@@ -694,66 +742,104 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 
                 fallback_event = None
                 try:
-                    if not stop_flag:
-                        nav_logger.info("========== Estimate Completion Progress ==========")
-                        if current_step != 0:
-                            nav_logger.info("========== Compute Relative Movements ==========")
-                            movements = navigator.compute_relative_movements(nav_logger, position_history)
-                        api_stage = "estimate_completion"
-                        api_started_at = time.perf_counter()
-                        estimation = navigator.estimate_completion(nav_logger, actions, landmarks, history_traj, observation, last_estimation, movements, viewpoint_images)
-                        last_estimation = estimation
-
-
-                        with open(position_file, "w") as f:
-                            json.dump(position_history, f, indent=2)
-                    
-
-                        api_stage = "completion_reformat"
-                        completion = self.resolve_completion_status(navigator, nav_logger, ep, current_step)
-                        if completion == "done" and current_step < 6:
-                            min_step_length = 6 if len(actions.splitlines()) <= 4 else 8
-
-
-                        if completion == "done" and current_step >= min_step_length:
-                            stop_flag = True
-                            nav_logger.info("Navigation task successfully completed")
-                        
-                        else:
-                            nav_logger.info("========== Detect Loop ==========")
-                            loop_flags, loop_info = navigator.detect_latest_loop_with_heading(nav_logger, position_history)
-                            nav_logger.info(f"loop_info: {loop_info}")
-                            nav_logger.info(f"loop_flags: {loop_flags}")
-                            detect_flag = loop_flags
-
-                            if not detect_flag:
-                                api_stage = "move_to_next_vp"
-                                api_started_at = time.perf_counter()
-                                nav_logger.info("========== Next Action Prediction ==========")
-                                predictions, thoughts, break_flag, score, pred_vp = navigator.move_to_next_vp(nav_logger, current_step, instruction, actions, landmarks, history_traj, estimation, observation, observe_dict, viewpoint_images)
+                    if joint_mode:
+                        api_stage = "joint_decision"
+                        candidates = {str(key): {"angle": float(radius_dict[key]), "distance": float(distance_dict[key])}
+                                      for key in radius_dict.keys() & distance_dict.keys() & observe_dict.keys()}
+                        if not candidates:
+                            raise JointError("No valid waypoint candidates")
+                        loop_flag, loop_info = navigator.detect_latest_loop_with_heading(nav_logger, position_history)
+                        evidence = loop_evidence(loop_info, joint_history) if loop_flag else None
+                        if loop_flag:
+                            joint_event(dict(episode_id=str(ep), step=current_step, phase="loop", evidence=evidence))
+                        movements = navigator.compute_relative_movements(nav_logger, position_history) if current_step else []
+                        decision = joint_navigator.decide(joint_state, joint_history, candidates, viewpoint_images,
+                                                          movements, evidence, ep, current_step)
+                        joint_state, changes = apply_updates(joint_state, decision["progress_updates"])
+                        joint_event(dict(episode_id=str(ep), step=current_step, phase="decision_result", decision=decision, changes=changes))
+                        if decision["stop_requested"]:
+                            api_stage = "joint_confirm"
+                            try:
+                                confirmation = joint_navigator.confirm(joint_state, joint_history, candidates, viewpoint_images, ep, current_step)
+                            except JointError as exc:
+                                confirmation = {"confirm_stop": False, "reason": str(exc)}
+                            joint_event(dict(episode_id=str(ep), step=current_step, phase="stop_confirmation", result=confirmation))
+                            if confirmation["confirm_stop"]:
+                                stop_flag = True
+                                nav_logger.info("Joint stop confirmed")
                             else:
-                                api_stage = "move_to_next_vp_with_loop"
-                                nav_logger.info("========== Next Action Prediction in Loop ==========")
-                                valid_viewpoints = set(map(str, observe_dict.keys()))
-                                match_step_info, match_step_vp, current_step_id, current_step_score = navigator.compare_matched_visual_similarity(
-                                    nav_logger, nav_history, loop_info, position_history, clip_sim, current_episodes[0].episode_id,
-                                    current_step, valid_viewpoints
-                                )
-                                api_started_at = time.perf_counter()
-                                predictions, thoughts, break_flag, score, pred_vp = navigator.move_to_next_vp_with_loop(nav_logger, current_step, instruction, actions, landmarks, history_traj, match_step_info, current_step_id, estimation, observation, observe_dict, viewpoint_images)
-                        
-                            position_history[-1]["score"] = score
-                            position_history[-1]["pred_vp"] = pred_vp
+                                api_stage = "joint_decision_after_rejected_stop"
+                                decision = joint_navigator.decide(joint_state, joint_history, candidates, viewpoint_images,
+                                                                  movements, evidence, ep, current_step, force_move=True)
+                                joint_state, more_changes = apply_updates(joint_state, decision["progress_updates"])
+                                changes += more_changes
+                                joint_event(dict(episode_id=str(ep), step=current_step, phase="decision_result", decision=decision, changes=more_changes))
+                        if not stop_flag:
+                            next_vp, thought = str(decision["next_waypoint"]), decision["reason"]
+                            position_history[-1].update(score=None, pred_vp=next_vp)
+                        with open(position_file, "w") as stream:
+                            json.dump(position_history, stream, indent=2)
+                    else:
+                        if not stop_flag:
+                            nav_logger.info("========== Estimate Completion Progress ==========")
+                            if current_step != 0:
+                                nav_logger.info("========== Compute Relative Movements ==========")
+                                movements = navigator.compute_relative_movements(nav_logger, position_history)
+                            api_stage = "estimate_completion"
+                            api_started_at = time.perf_counter()
+                            estimation = navigator.estimate_completion(nav_logger, actions, landmarks, history_traj, observation, last_estimation, movements, viewpoint_images)
+                            last_estimation = estimation
+
+
                             with open(position_file, "w") as f:
                                 json.dump(position_history, f, indent=2)
+                    
 
-                            nav_logger.info("========== Thought ==========")
-                            pred_thought = dict(zip(predictions, thoughts))
+                            api_stage = "completion_reformat"
+                            completion = self.resolve_completion_status(navigator, nav_logger, ep, current_step)
+                            if completion == "done" and current_step < 6:
+                                min_step_length = 6 if len(actions.splitlines()) <= 4 else 8
+
+
+                            if completion == "done" and current_step >= min_step_length:
+                                stop_flag = True
+                                nav_logger.info("Navigation task successfully completed")
                         
-                            nav_logger.info("========== Test Decision ==========")
-                            api_stage = "test_decisions"
-                            api_started_at = time.perf_counter()
-                            next_vp, thought, error_number = navigator.test_decisions(nav_logger, pred_thought, observation, instruction, error_number, observe_dict)
+                            else:
+                                nav_logger.info("========== Detect Loop ==========")
+                                loop_flags, loop_info = navigator.detect_latest_loop_with_heading(nav_logger, position_history)
+                                nav_logger.info(f"loop_info: {loop_info}")
+                                nav_logger.info(f"loop_flags: {loop_flags}")
+                                detect_flag = loop_flags
+
+                                if not detect_flag:
+                                    api_stage = "move_to_next_vp"
+                                    api_started_at = time.perf_counter()
+                                    nav_logger.info("========== Next Action Prediction ==========")
+                                    predictions, thoughts, break_flag, score, pred_vp = navigator.move_to_next_vp(nav_logger, current_step, instruction, actions, landmarks, history_traj, estimation, observation, observe_dict, viewpoint_images)
+                                else:
+                                    api_stage = "move_to_next_vp_with_loop"
+                                    nav_logger.info("========== Next Action Prediction in Loop ==========")
+                                    valid_viewpoints = set(map(str, observe_dict.keys()))
+                                    match_step_info, match_step_vp, current_step_id, current_step_score = navigator.compare_matched_visual_similarity(
+                                        nav_logger, nav_history, loop_info, position_history, clip_sim, current_episodes[0].episode_id,
+                                        current_step, valid_viewpoints
+                                    )
+                                    api_started_at = time.perf_counter()
+                                    predictions, thoughts, break_flag, score, pred_vp = navigator.move_to_next_vp_with_loop(nav_logger, current_step, instruction, actions, landmarks, history_traj, match_step_info, current_step_id, estimation, observation, observe_dict, viewpoint_images)
+                        
+                                position_history[-1]["score"] = score
+                                position_history[-1]["pred_vp"] = pred_vp
+                                with open(position_file, "w") as f:
+                                    json.dump(position_history, f, indent=2)
+
+                                nav_logger.info("========== Thought ==========")
+                                pred_thought = dict(zip(predictions, thoughts))
+                        
+                                nav_logger.info("========== Test Decision ==========")
+                                api_stage = "test_decisions"
+                                api_started_at = time.perf_counter()
+                                next_vp, thought, error_number = navigator.test_decisions(nav_logger, pred_thought, observation, instruction, error_number, observe_dict)
 
 
 
@@ -804,6 +890,16 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                         log_recovery(fallback_event)
                         nav_history = append_timeout_history(nav_history, current_step, next_vp,
                                                              curr_observe, random_move=True)
+                    elif joint_mode:
+                        after = envs.call_at(0, "get_agent_info", {})
+                        record = dict(episode_id=str(ep), step=current_step, selected_waypoint=next_vp,
+                                      decision_reason=thought, position_before=current_position,
+                                      heading_before=current_heading, position_after=after.get("position"),
+                                      heading_after=after.get("heading"), action=env_actions[0],
+                                      observation_ref=os.path.join(config.ARTIFACT_DIR, "images", str(ep), str(current_step)),
+                                      execution_status="environment_step_returned", collision=None, state_updates=changes)
+                        joint_history.append(record)
+                        joint_event(dict(episode_id=str(ep), step=current_step, phase="execution", record=record))
                     else:
                         api_stage = "save_history"
                         api_started_at = time.perf_counter()
@@ -896,6 +992,8 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                         "metrics": metric,
                         "timestamp": time.time()
                     }
+                    if joint_mode:
+                        result_record["provenance"] = {"navigation_mode": "joint", "run_timestamp": config.RUN_TIMESTAMP}
                     if fallback_enabled:
                         result_record["provenance"] = dict(
                             mode="think_timeout_fallback" if config.THINKING else "nothink_timeout_fallback", fallback_count=fallback_count,
@@ -970,7 +1068,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     rgb_frames,
                 )
                 headings = headings.tolist()
-            except APIError as error:
+            except (APIError, JointError) as error:
                 if envs.num_envs != 1 or self.world_size != 1:
                     raise
                 status = getattr(error, "status_code", None)

@@ -63,6 +63,7 @@ def main():
                         help="Use a random valid waypoint after navigation inference timeout")
     parser.add_argument("--timeout-fallback-seed", type=int, default=0,
                         help="Independent seed for timeout fallback")
+    parser.add_argument("--navigation-mode", choices=("baseline", "joint"), default="baseline")
     parser.add_argument("--thinking", action="store_true", help="Enable model reasoning")
     parser.add_argument("--navigation-video-fps", type=int, choices=range(1, 61), metavar="1..60", default=0, help="Encode episode video on completion (default: disabled)")
     parser.add_argument("--save-trajectories", action="store_true",
@@ -78,7 +79,8 @@ def run_exp(exp_name: str, exp_config: str,
             llm: str = None, api_key: str = None, target_episode_ids: int = 181,
             resume_episode_ids: str = "", timeout_fallback: bool = False,
             timeout_fallback_seed: int = 0, thinking: bool = False,
-            save_trajectories: bool = False, navigation_video_fps: int = 0) -> None:
+            save_trajectories: bool = False, navigation_video_fps: int = 0,
+            navigation_mode: str = "baseline") -> None:
     git_snapshot = git_run_snapshot()
     config = get_config(exp_config, opts)
     config.defrost()
@@ -100,6 +102,7 @@ def run_exp(exp_name: str, exp_config: str,
     config.ARTIFACT_DIR = os.path.join("logs", "experiment_artifacts", exp_name, config.RUN_TIMESTAMP)
     config.VIDEO_DIR = os.path.join(config.ARTIFACT_DIR, "videos")
     config.TENSORBOARD_DIR = os.path.join(config.ARTIFACT_DIR, "tensorboard")
+    config.NAVIGATION_MODE = navigation_mode
     config.THINKING = thinking
     config.NAVIGATION_VIDEO_FPS = navigation_video_fps
     config.SAVE_TRAJECTORIES = save_trajectories

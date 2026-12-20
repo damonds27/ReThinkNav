@@ -62,6 +62,9 @@ class BatchTests(unittest.TestCase):
                 root = Path(directory)
                 path = root / 'results.jsonl'
                 path.write_bytes(line('1'))
+                manifest_dir = root / 'logs/experiment_artifacts' / batch.EXPERIMENT / 'previous'
+                manifest_dir.mkdir(parents=True)
+                (manifest_dir / 'run_manifest.json').write_text(json.dumps({'model': {'requested': batch.MODEL, 'thinking_enabled_requested': False}, 'navigation': {'mode': 'baseline'}, 'fallback': {'enabled': False}}))
                 original = path.read_bytes()
                 calls = []
                 class FakeProcess:
@@ -104,6 +107,79 @@ class BatchTests(unittest.TestCase):
             args.skip_episode_ids = '3'
             with self.assertRaises(ValueError):
                 batch.run(args)
+
+    def test_four_mode_commands_and_legacy_defaults(self):
+        for mode in ('baseline', 'joint'):
+            for thinking in (False, True):
+                cmd = batch.command('python', ['7', '11'], 'fresh-experiment', mode, thinking)
+                self.assertEqual(cmd[cmd.index('--exp_name') + 1], 'fresh-experiment')
+                self.assertEqual('--thinking' in cmd, thinking)
+                self.assertEqual('--navigation-mode' in cmd, mode == 'joint')
+                if mode == 'joint':
+                    self.assertEqual(cmd[cmd.index('--navigation-mode') + 1], 'joint')
+                self.assertNotIn('--timeout-fallback', cmd)
+        legacy = batch.command('python', ['7'])
+        self.assertEqual(legacy[legacy.index('--exp_name') + 1], batch.EXPERIMENT)
+        self.assertNotIn('--thinking', legacy)
+        self.assertNotIn('--navigation-mode', legacy)
+
+    def test_configuration_validation_and_new_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = root / 'results.jsonl'
+            self.assertEqual(batch.read_results(result, ['7']), (b'', {}))
+            with mock.patch.object(batch, 'ROOT', root):
+                batch.validate_experiment('new', 'joint', True, result)
+                result.write_bytes(line('7'))
+                with self.assertRaisesRegex(ValueError, 'no run manifest'):
+                    batch.validate_experiment('new', 'joint', True, result)
+                directory = root / 'logs/experiment_artifacts/new/first'
+                directory.mkdir(parents=True)
+                manifest = directory / 'run_manifest.json'
+                data = {'model': {'requested': batch.MODEL, 'thinking_enabled_requested': True},
+                        'navigation': {'mode': 'joint'}, 'fallback': {'enabled': False}}
+                manifest.write_text(json.dumps(data))
+                batch.validate_experiment('new', 'joint', True, result)
+                for mode, thinking in [('baseline', True), ('joint', False)]:
+                    with self.assertRaisesRegex(ValueError, 'mismatch'):
+                        batch.validate_experiment('new', mode, thinking, result)
+                data['model']['requested'] = 'different-model'
+                manifest.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, 'mismatch'):
+                    batch.validate_experiment('new', 'joint', True, result)
+
+    def test_new_experiment_starts_and_resumes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = root / 'logs/eval_results/new/realtime_stats_rank0.jsonl'
+            calls = []
+            class FakeProcess:
+                pid = 123456
+                returncode = 0
+                def __init__(self, cmd, **kwargs):
+                    ids = cmd[cmd.index('--resume-episode-ids') + 1].split(',')
+                    calls.append(ids)
+                    manifest = root / 'logs/experiment_artifacts/new/run1/run_manifest.json'
+                    manifest.parent.mkdir(parents=True, exist_ok=True)
+                    manifest.write_text(json.dumps({'model': {'requested': batch.MODEL, 'thinking_enabled_requested': True},
+                                                    'navigation': {'mode': 'joint'}, 'fallback': {'enabled': False}}))
+                    with result.open('ab') as stream:
+                        for episode in ids:
+                            stream.write(line(episode))
+                def poll(self):
+                    return 0
+            args = type('Args', (), {'batch_size': 2, 'rest_seconds': 0, 'python': 'fake',
+                                     'skip_episode_ids': '', 'experiment': 'new',
+                                     'navigation_mode': 'joint', 'thinking': True})()
+            with mock.patch.object(batch, 'ROOT', root), mock.patch.object(batch, 'ordered_targets', return_value=['1', '2', '3']), \
+                 mock.patch.object(batch, 'monitor', return_value=None), mock.patch.object(batch.subprocess, 'Popen', FakeProcess), \
+                 mock.patch.object(batch.os, 'killpg', side_effect=ProcessLookupError), mock.patch.object(batch, 'unload_model'):
+                batch.run(args)
+                self.assertEqual(calls, [['1', '2'], ['3']])
+                before = result.read_bytes()
+                batch.run(args)
+                self.assertEqual(calls, [['1', '2'], ['3']])
+                self.assertEqual(result.read_bytes(), before)
 
     def test_unload_failure_stops_next_batch(self):
         # The controller propagates unload_model errors rather than retrying a batch.

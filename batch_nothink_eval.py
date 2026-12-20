@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the existing NoThink evaluation in separate, resumable batches."""
+"""Run one configured evaluation in separate, resumable batches."""
 import argparse
 import csv
 import datetime as dt
@@ -55,8 +55,10 @@ def ordered_targets(manifest_path=MANIFEST):
 
 def read_results(path, targets):
     path = Path(path)
+    if not path.exists():
+        return b'', {}
     if not path.is_file():
-        raise ValueError('Existing results file is missing: {}'.format(path))
+        raise ValueError('Results path is not a file: {}'.format(path))
     content = path.read_bytes()
     if content and not content.endswith(b'\n'):
         raise ValueError('Results contain an incomplete final line; inspect before resuming')
@@ -147,11 +149,35 @@ def unload_model():
         time.sleep(1)
 
 
-def command(python, selected):
-    return [python, '-B', 'run.py', '--exp_name', EXPERIMENT, '--exp-config', 'run_ReThinkNav.yaml',
+def command(python, selected, experiment=EXPERIMENT, navigation_mode='baseline', thinking=False):
+    args = [python, '-B', 'run.py', '--exp_name', experiment, '--exp-config', 'run_ReThinkNav.yaml',
             '--llm', MODEL, '--api_key', 'not-needed', '--target_episode_ids', '0',
-            '--resume-episode-ids', ','.join(selected), 'SIMULATOR_GPU_IDS', '[0]',
-            'TORCH_GPU_ID', '0', 'TORCH_GPU_IDS', '[0]', 'EVAL.SPLIT', 'val_unseen']
+            '--resume-episode-ids', ','.join(selected)]
+    # Preserve the original default command exactly for existing NoThink runs.
+    if navigation_mode != 'baseline':
+        args += ['--navigation-mode', navigation_mode]
+    if thinking:
+        args.append('--thinking')
+    return args + ['SIMULATOR_GPU_IDS', '[0]', 'TORCH_GPU_ID', '0',
+                   'TORCH_GPU_IDS', '[0]', 'EVAL.SPLIT', 'val_unseen']
+
+
+def validate_experiment(experiment, navigation_mode, thinking, results_path):
+    if not experiment or experiment in ('.', '..') or Path(experiment).name != experiment:
+        raise ValueError('Experiment name must be one directory component')
+    parent = ROOT / 'logs/experiment_artifacts' / experiment
+    manifests = sorted(parent.glob('*/run_manifest.json')) if parent.is_dir() else []
+    if Path(results_path).exists() and Path(results_path).stat().st_size and not manifests:
+        raise ValueError('Existing results have no run manifest; configuration cannot be verified')
+    for path in manifests:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        model = data.get('model', {})
+        actual = (data.get('navigation', {}).get('mode', 'baseline'),
+                  model.get('thinking_enabled_requested'), model.get('requested'))
+        if actual != (navigation_mode, thinking, MODEL):
+            raise ValueError('Experiment configuration mismatch in {}: {}'.format(path, actual))
+        if navigation_mode == 'joint' and data.get('fallback', {}).get('enabled') is not False:
+            raise ValueError('Existing joint experiment fallback setting is incompatible: {}'.format(path))
 
 
 def lock(path):
@@ -167,20 +193,26 @@ def lock(path):
 def run(args):
     os.chdir(ROOT)
     order = ordered_targets()
+    experiment = getattr(args, 'experiment', EXPERIMENT)
+    navigation_mode = getattr(args, 'navigation_mode', 'baseline')
+    thinking = getattr(args, 'thinking', False)
+    results_path = RESULTS if experiment == EXPERIMENT else ROOT / 'logs/eval_results' / experiment / 'realtime_stats_rank0.jsonl'
+    validate_experiment(experiment, navigation_mode, thinking, results_path)
     skipped = (resume.select_episode_ids(args.skip_episode_ids, set(order))
                if args.skip_episode_ids else set())
     scheduled = [episode for episode in order if episode not in skipped]
     # Use a separate controller lock: the evaluation itself locks its results file.
-    with lock(str(RESULTS) + '.batch-controller.lock'):
-        with lock(str(RESULTS) + '.lock'):
-            before, results = read_results(RESULTS, order)
-        log_root = ROOT / 'logs/batch_scheduler' / EXPERIMENT
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock(str(results_path) + '.batch-controller.lock'):
+        with lock(str(results_path) + '.lock'):
+            before, results = read_results(results_path, order)
+        log_root = ROOT / 'logs/batch_scheduler' / experiment
         log_root.mkdir(parents=True, exist_ok=True)
         run_dir = log_root / dt.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         run_dir.mkdir()
         print('Scheduler logs:', run_dir, flush=True)
         with open(run_dir / 'scheduler_manifest.json', 'x', encoding='utf-8') as stream:
-            json.dump({'experiment': EXPERIMENT, 'original_manifest': str(MANIFEST),
+            json.dump({'experiment': experiment, 'navigation_mode': navigation_mode, 'thinking': thinking, 'target_reference_manifest': str(MANIFEST),
                        'initial_completed_ids': sorted(results, key=int),
                        'initial_results_sha256': hashlib.sha256(before).hexdigest(),
                        'batch_size': args.batch_size, 'rest_seconds': args.rest_seconds,
@@ -204,8 +236,9 @@ def run(args):
             while any(episode not in results for episode in scheduled):
                 if errors:
                     raise RuntimeError('Resource monitor failed: {}'.format(errors[0]))
-                with lock(str(RESULTS) + '.lock'):
-                    current, checked = read_results(RESULTS, order)
+                with lock(str(results_path) + '.lock'):
+                    validate_experiment(experiment, navigation_mode, thinking, results_path)
+                    current, checked = read_results(results_path, order)
                     if current != before:
                         raise RuntimeError('Results changed outside the batch scheduler')
                 selected = [episode for episode in scheduled if episode not in checked][:args.batch_size]
@@ -219,7 +252,7 @@ def run(args):
                     log.write('Selected IDs: {}\n'.format(','.join(selected)))
                     log.flush()
                     try:
-                        child = subprocess.Popen(command(args.python, selected), cwd=str(ROOT), env=env,
+                        child = subprocess.Popen(command(args.python, selected, experiment, navigation_mode, thinking), cwd=str(ROOT), env=env,
                                                  stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                         while child.poll() is None:
                             if errors:
@@ -246,8 +279,8 @@ def run(args):
                     pass
                 else:
                     raise RuntimeError('Batch process group still exists; inspect remaining simulator processes')
-                with lock(str(RESULTS) + '.lock'):
-                    before, results = verify_batch(RESULTS, order, before, results, selected)
+                with lock(str(results_path) + '.lock'):
+                    before, results = verify_batch(results_path, order, before, results, selected)
                 print('Batch complete: {}/{}; results SHA-256 {}'.format(
                     len(results), len(order), hashlib.sha256(before).hexdigest()), flush=True)
                 if not any(episode not in results for episode in scheduled):
@@ -274,6 +307,9 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--exp-name', dest='experiment', default=EXPERIMENT)
+    parser.add_argument('--navigation-mode', choices=('baseline', 'joint'), default='baseline')
+    parser.add_argument('--thinking', action='store_true')
     parser.add_argument('--batch-size', type=int, default=10)
     parser.add_argument('--rest-seconds', type=int, default=300)
     parser.add_argument('--skip-episode-ids', default='',

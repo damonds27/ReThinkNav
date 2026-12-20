@@ -217,7 +217,7 @@ class TimeoutFallbackTests(unittest.TestCase):
                 navigator = FakeNavigator(stage)
                 events = []
                 ns = dict(
-                    stop_flag=False, ep=181, nav_logger=logging.getLogger("fallback-test"),
+                    joint_mode=False, stop_flag=False, ep=181, nav_logger=logging.getLogger("fallback-test"),
                     current_step=19, movements=[], navigator=navigator,
                     position_history=[{"step": 19, "position": [0, 0, 0], "heading": 0}],
                     actions="actions", landmarks="landmarks", history_traj="history", observation="obs", instruction="instruction",
