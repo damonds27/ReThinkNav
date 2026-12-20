@@ -1,6 +1,7 @@
 """Joint mode validation and request sequencing without Habitat or Ollama."""
 import importlib.util
 import json
+import math
 from pathlib import Path
 import unittest
 
@@ -106,6 +107,36 @@ class JointTests(unittest.TestCase):
             self.assertEqual(record['execution_status'], 'environment_step_returned')
             self.assertEqual(len(record['position_before']), 3)
             self.assertEqual(len(record['position_after']), 3)
+
+    def test_predictor_mapping_all_bins(self):
+        views = {str(i): {'rgb': i} for i in range(12)}
+        for i in range(120):
+            angle = 2 * math.pi - math.radians(3 * i)
+            candidates, images = joint.joint_waypoints([angle], [1.25], views)
+            self.assertEqual(images['0'], (-((i + 5) // 10)) % 12)
+            self.assertEqual(candidates['0']['angle'], angle)
+        self.assertEqual(joint.sensor_view('rgb'), '0')
+        self.assertEqual(joint.sensor_view('rgb_330.0'), '11')
+        self.assertEqual(joint.sensor_view('depth_30.0'), '1')
+
+    def test_overlapping_candidates_keep_actions_and_share_images(self):
+        views = {str(i): {'rgb': i} for i in range(12)}
+        angles = list(map(math.radians, [183, 66, 48, 33, 18]))
+        distances = [1.25, .75, 1., .75, 2.75]
+        candidates, images = joint.joint_waypoints(angles, distances, views)
+        self.assertEqual(list(images.values()), [6, 2, 2, 1, 1])
+        self.assertEqual([c['distance'] for c in candidates.values()], distances)
+        self.assertEqual(candidates['0']['turn_deg'], -177)
+        self.assertEqual(candidates['4']['direction'], 'left')
+        client = FakeClient([self.move])
+        nav = joint.JointNavigator(client, lambda e: None, {'decision': 'prompt'})
+        decision = nav.decide(self.state, [], candidates, images, [], None, 40, 5)
+        _, payload, pixels, fmt = client.inputs[0]
+        self.assertEqual(pixels, [6, 2, 1])
+        self.assertEqual([m['image'] for m in payload['image_mapping']], [1, 2, 2, 3, 3])
+        self.assertEqual(fmt['json_schema']['schema']['anyOf'][0]['properties']['next_waypoint']['enum'],
+                         ['0', '1', '2', '3', '4'])
+        self.assertEqual(candidates[decision['next_waypoint']]['angle'], angles[3])
 
     def test_dynamic_schema(self):
         payload = {'task_state': self.state, 'candidates': [{'id': '3'}], 'force_move': True}
