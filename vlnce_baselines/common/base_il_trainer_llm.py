@@ -431,7 +431,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         if joint_mode:
             manifest["navigation"].update(prediction="joint structured decision", completion_reformat=None,
                                           history="full structured episode history", format_attempts=2,
-                                          stop_confirmation=True, loop_recovery="joint decision context")
+                                          stop_confirmation=False, min_stop_steps=6, loop_recovery="joint decision context")
         # Existing runs of an experiment must use the same navigation mode,
         # including runs that failed before creating their first result.
         experiment_artifacts = os.path.dirname(config.ARTIFACT_DIR)
@@ -758,17 +758,11 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                         joint_state, changes = apply_updates(joint_state, decision["progress_updates"])
                         joint_event(dict(episode_id=str(ep), step=current_step, phase="decision_result", decision=decision, changes=changes))
                         if decision["stop_requested"]:
-                            api_stage = "joint_confirm"
-                            try:
-                                confirmation = joint_navigator.confirm(joint_state, joint_history, candidates, viewpoint_images, ep, current_step)
-                            except JointError as exc:
-                                confirmation = {"confirm_stop": False, "reason": str(exc)}
-                            joint_event(dict(episode_id=str(ep), step=current_step, phase="stop_confirmation", result=confirmation))
-                            if confirmation["confirm_stop"]:
+                            if current_step >= 6:
                                 stop_flag = True
-                                nav_logger.info("Joint stop confirmed")
+                                nav_logger.info("Joint stop accepted (minimum 6 steps reached)")
                             else:
-                                api_stage = "joint_decision_after_rejected_stop"
+                                api_stage = "joint_decision_before_min_steps"
                                 decision = joint_navigator.decide(joint_state, joint_history, candidates, viewpoint_images,
                                                                   movements, evidence, ep, current_step, force_move=True)
                                 joint_state, more_changes = apply_updates(joint_state, decision["progress_updates"])
