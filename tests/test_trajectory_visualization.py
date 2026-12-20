@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-MODULE = Path(__file__).resolve().parents[1] / "vlnce_baselines/common/visualization/trajectory.py"
+MODULE = Path(__file__).resolve().parents[1] / "vlnce_baselines/common/analysis/visualization/trajectory.py"
 spec = importlib.util.spec_from_file_location("trajectory", MODULE)
 trajectory = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(trajectory)

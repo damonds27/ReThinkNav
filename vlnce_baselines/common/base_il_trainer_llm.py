@@ -908,7 +908,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                         # Capture the metric path and observed final pose before reset.
                         # Export must not alter navigation or metric calculations.
                         try:
-                            from vlnce_baselines.common.visualization.trajectory import save_episode_trajectory
+                            from vlnce_baselines.common.analysis.visualization.trajectory import save_episode_trajectory
                             terminal = envs.call_at(i, "get_agent_info", {})["position"]
                             path_source = ("metric_current_path" if "current_path" in envs.current_episodes()[i].info
                                            else "metric_position_measure")
@@ -921,7 +921,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     if config.get("NAVIGATION_VIDEO_FPS", 0):
                         import subprocess
                         try:
-                            subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "visualization", "trajectory.py"),
+                            subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "analysis", "visualization", "trajectory.py"),
                                             "--exp-name", config.EXPERIMENT_NAME, "--episode-id", str(current_episodes[i].episode_id),
                                             "--video", "--fps", str(config.NAVIGATION_VIDEO_FPS)], check=True)
                         except (OSError, subprocess.SubprocessError) as exc:

@@ -309,7 +309,10 @@ def main(argv=None):
                 output = Path(staging) / "episode"
                 render(panels, grid, lower, upper, output, episode_id, args.annotate_steps)
                 if args.video:
-                    from navigation_video import write_video
+                    if __package__:
+                        from .navigation_video import write_video
+                    else:
+                        from navigation_video import write_video
                     write_video(first, episode_id, grid, lower, upper, output, args, project, navmesh)
                 output.rename(destination)
             output = destination

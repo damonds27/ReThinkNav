@@ -128,8 +128,8 @@ DATASET:
 From the repository root in the Habitat 0.1.7 evaluation environment (with matplotlib installed):
 
 ```bash
-python -m vlnce_baselines.common.visualization.trajectory --exp-name VL-think-batch-100 --episode-id 7
-python -m vlnce_baselines.common.visualization.trajectory --exp-name VL-think-batch-100 VL-nothink-batch-100-retry --episode-id 7
+python -m vlnce_baselines.common.analysis.visualization.trajectory --exp-name VL-think-batch-100 --episode-id 7
+python -m vlnce_baselines.common.analysis.visualization.trajectory --exp-name VL-think-batch-100 VL-nothink-batch-100-retry --episode-id 7
 ```
 
 Use `--all` instead of `--episode-id` to draw all common completed episodes,
@@ -161,3 +161,13 @@ comparison figures rather than navigation videos.
 We acknowledge that some parts of our code are adapted from existing open-source projects. Specifically, we reference the following repositories: **[Open-Nav](https://github.com/YanyuanQiao/Open-Nav)**, **[DiscussNav](https://github.com/LYX0501/DiscussNav)**, **[Discrete-Continuous-VLN](https://github.com/YicongHong/Discrete-Continuous-VLN)**, **[SpatialBot](https://github.com/BAAI-DCAI/SpatialBot)**, **[RAM](https://github.com/xinyu1205/recognize-anything)**
 
 
+
+按实验和原始运行目录生成 Episode 统计（重复运行前请先移动已有统计文件）：
+
+```bash
+~/anaconda3/envs/opennav/bin/python vlnce_baselines/common/analysis/episode_stats.py \
+  --exp-name VL-think-batch-100 \
+  --run-dir logs/experiment_artifacts/VL-think-batch-100/20261218_162117_459222
+```
+
+统计文件保存在 `logs/analysis/<exp_name>/<run_timestamp>/`。空值表示未知，LLM 请求次数只统计有成功响应的请求，耗尽重试的请求不会计入；Token 是已有 usage 的合计，可能存在缺失。
