@@ -30,7 +30,7 @@ from vlnce_baselines.common.episode_resume import (
 from vlnce_baselines.common.timeout_fallback import episode_rng, choose_waypoint, append_timeout_history
 from vlnce_baselines.common.navigator.joint import JointNavigator, JointError, loop_evidence
 from vlnce_baselines.common.navigator.prompts import (JOINT_PARSE, JOINT_DECISION, JOINT_LOOP_DECISION,
-                                                      JOINT_CONFIRM, JOINT_GOAL_VERIFICATION)
+                                                      JOINT_GOAL_VERIFICATION)
 from habitat_baselines.common.base_il_trainer import BaseILTrainer
 from habitat_baselines.common.baseline_registry import baseline_registry
 from habitat_baselines.common.environments import get_env_class
@@ -586,7 +586,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 stream.write(json.dumps(event, ensure_ascii=False) + "\n")
         joint_navigator = (JointNavigator(navigator.llm, joint_event,
                            {"initialize": JOINT_PARSE, "decision": JOINT_DECISION,
-                            "decision_loop": JOINT_LOOP_DECISION, "confirm": JOINT_CONFIRM,
+                            "decision_loop": JOINT_LOOP_DECISION,
                             "goal_verification": JOINT_GOAL_VERIFICATION})
                            if joint_mode else None)
 
