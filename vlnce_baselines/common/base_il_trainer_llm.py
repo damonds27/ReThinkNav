@@ -586,7 +586,8 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 stream.write(json.dumps(event, ensure_ascii=False) + "\n")
         joint_navigator = (JointNavigator(navigator.llm, joint_event,
                            {"initialize": JOINT_PARSE, "decision": JOINT_DECISION,
-                            "decision_loop": JOINT_LOOP_DECISION, "confirm": JOINT_CONFIRM})
+                            "decision_loop": JOINT_LOOP_DECISION, "confirm": JOINT_CONFIRM,
+                            "goal_verification": JOINT_GOAL_VERIFICATION})
                            if joint_mode else None)
 
         # Per-step navigation and LLM telemetry.
