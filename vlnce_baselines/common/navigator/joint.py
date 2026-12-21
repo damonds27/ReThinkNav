@@ -190,7 +190,7 @@ class JointNavigator:
     def confirm(self, state, history, candidates, images, episode, step):
         ordered = sorted(candidates, key=int)
         payload = {'instruction': state['instruction'], 'global_goal': state['global_goal'],
-                   'navigation_stages': state['navigation_stages'], 'navigation_state': state,
+                   'navigation_stages': state['navigation_stages'], 'navigation_state': state, 'history': history,
                    'image_mapping': [{'image': i + 1, 'waypoint': x} for i, x in enumerate(ordered)]}
         def validate(value):
             if type(value.get('confirm_stop')) is not bool or not isinstance(value.get('reason'), str) or not value['reason'].strip():
