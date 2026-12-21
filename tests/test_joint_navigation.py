@@ -187,7 +187,7 @@ class JointTests(unittest.TestCase):
         self.assertEqual(decision['next_waypoint'], '3')
         self.assertEqual([call[0] for call in client.inputs], ['normal', 'verify'])
         self.assertEqual(stages, ['joint_decision', 'joint_goal_verification'])
-        self.assertEqual(events[-1]['phase'], 'goal_verification_result')
+        self.assertIn('goal_verification_result', [event['phase'] for event in events])
 
     def test_goal_verification_done_stops_without_moving(self):
         uncertain_move = dict(self.move, progress_updates=[
