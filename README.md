@@ -105,6 +105,22 @@ Before running inference with ReThinkNav, make sure to deploy your LLM. We use Q
 You can specify which LLM to use via the --llm argument in the ollama.py
 Open-source LLMs must be deployed separately and configured before use.
 
+### Resumable batch evaluation
+For resumable batches, use `batch_eval.py`. For example, to evaluate
+Episodes 11 and 312 in Joint Think mode:
+
+```bash
+python -B batch_eval.py --exp-name joint-think-11-312 --navigation-mode joint --thinking \
+  --episode-ids 11,312 --confirm-exclusive-ollama
+```
+
+The selection applies to this invocation and does not change the full 100
+Episode evaluation target. Episodes run in the dataset's scene order. Completed
+results are skipped, and timeouts are deferred for the current invocation.
+Without `--episode-ids`, Episode 810 is deferred by default. With an explicit
+selection, include `--skip-episode-ids 810` to defer it, or use
+`--skip-episode-ids ''` to defer none.
+
 
 ### Modifying Evaluation Episodes
 To change the number of evaluation episodes, edit the following field in:

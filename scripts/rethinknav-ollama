@@ -1,0 +1,310 @@
+#!/usr/bin/python3 -I
+"""Root owned helper. Only status and fixed model operations may be delegated."""
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+UNIT = 'ollama.service'
+MODEL = 'qwen3.8:27b'
+BASE = 'http://127.0.0.1:11434'
+HELPER = Path('/usr/local/sbin/rethinknav-ollama')
+DROP = Path('/etc/systemd/system/ollama.service.d/90-rethinknav-affinity.conf')
+POLICIES = Path('/etc/sudoers.d')
+MARK = '# Managed by ReThinkNav Ollama helper\n'
+HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C'}
+
+
+def cmd(args, timeout=10):
+    return subprocess.check_output(args, text=True, stderr=subprocess.PIPE,
+                                   env=ENV, timeout=timeout).strip()
+
+
+def cpus(value):
+    if not re.fullmatch(r'[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*', value.strip()):
+        raise ValueError('Invalid CPU list')
+    result = set()
+    for item in value.strip().split(','):
+        parts = item.split('-')
+        if any(int(p) > 65535 for p in parts):
+            raise ValueError('CPU number out of range')
+        if len(parts) == 1 and parts[0].isdigit():
+            result.add(int(parts[0]))
+        elif len(parts) == 2 and all(p.isdigit() for p in parts) and int(parts[0]) <= int(parts[1]):
+            result.update(range(int(parts[0]), int(parts[1]) + 1))
+        else:
+            raise ValueError('Invalid CPU list')
+    return result
+
+
+def wanted(setting):
+    online = cpus(Path('/sys/devices/system/cpu/online').read_text())
+    if setting == 'none':
+        return None
+    if setting == 'auto':
+        return online - {1} if 1 in online and len(online) > 1 else online
+    if setting != setting.strip():
+        raise ValueError('Invalid CPU setting')
+    target = cpus(setting)
+    if not target or not target <= online:
+        raise ValueError('Requested CPUs are not online')
+    return target
+
+
+def policy_text(user):
+    if not re.fullmatch(r'[a-z_][a-z0-9_-]*', user) or user == 'root':
+        raise ValueError('Invalid user')
+    if pwd.getpwnam(user).pw_uid == 0:
+        raise ValueError('Root cannot be the evaluation user')
+    return (MARK + user + ' ALL=(root) NOPASSWD: ' +
+            str(HELPER) + ' status, ' + str(HELPER) + ' cycle --confirm-exclusive-ollama, ' +
+            str(HELPER) + ' unload --confirm-exclusive-ollama\n')
+
+
+def api(path, data=None, timeout=5):
+    req = urllib.request.Request(BASE + path,
+        data=json.dumps(data).encode() if data is not None else None,
+        headers={'Content-Type': 'application/json'})
+    with HTTP.open(req, timeout=timeout) as response:
+        return json.load(response)
+
+
+def identity():
+    output = cmd(['/usr/bin/systemctl', 'show', UNIT,
+                  '--property=MainPID,ControlGroup,ExecStart,User,ActiveState,KillMode'])
+    state = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
+    pid = int(state.get('MainPID', '0'))
+    group = state.get('ControlGroup')
+    if (pid <= 1 or group != '/system.slice/ollama.service' or state.get('User') != 'ollama'
+            or state.get('ActiveState') != 'active' or state.get('KillMode') != 'control-group'
+            or not re.search(r'path=[^ ;]*/ollama\s*;', state.get('ExecStart', ''))):
+        raise RuntimeError('Dedicated ollama.service identity not verified')
+    args = Path('/proc/{}/cmdline'.format(pid)).read_bytes().split(b'\0')
+    if (not args or Path(os.fsdecode(args[0])).name != 'ollama' or b'serve' not in args
+            or '0::' + group not in Path('/proc/{}/cgroup'.format(pid)).read_text().splitlines()):
+        raise RuntimeError('Service process identity not verified')
+    listeners = cmd(['/usr/bin/ss', '-H', '-ltnp', 'sport = :11434'])
+    owners = set(map(int, re.findall(r'pid=(\d+)', listeners)))
+    if owners != {pid} or '127.0.0.1:11434' not in listeners or len(listeners.splitlines()) != 1:
+        raise RuntimeError('Loopback listener ownership not verified')
+    return pid, group
+
+
+def exclusive():
+    result = identity()
+    if cmd(['/usr/bin/ss', '-H', '-tn', 'state', 'established', 'sport = :11434']):
+        raise RuntimeError('Ollama has active clients')
+    models = api('/api/ps').get('models')
+    if not isinstance(models, list) or any(m.get('name', m.get('model')) != MODEL for m in models):
+        raise RuntimeError('Other or unknown models are loaded')
+    return result
+
+
+def setting():
+    if not DROP.exists():
+        return 'none'
+    body = DROP.read_text()
+    match = re.match(re.escape(MARK) + r'# setting=([a-z0-9,\-]+)\n', body)
+    if not match:
+        raise RuntimeError('Unmanaged affinity configuration')
+    mode = match.group(1)
+    if mode == 'none' or wanted(mode) is None:
+        raise RuntimeError('Invalid managed affinity configuration')
+    return mode
+
+
+def status():
+    pid, group = identity()
+    base = Path('/sys/fs/cgroup' + group)
+    effective = cpus((base / 'cpuset.cpus.effective').read_text())
+    threads = {}
+    for procs in base.rglob('cgroup.procs'):
+        for proc in procs.read_text().split():
+            try:
+                tasks = list(Path('/proc/{}/task'.format(proc)).iterdir())
+            except FileNotFoundError:
+                continue
+            for task in tasks:
+                try:
+                    body = (task / 'status').read_text()
+                except FileNotFoundError:
+                    continue
+                match = re.search(r'^Cpus_allowed_list:\s*(.+)$', body, re.M)
+                if not match:
+                    raise RuntimeError('Thread affinity unavailable')
+                threads[task.name] = match.group(1)
+    if str(pid) not in threads:
+        raise RuntimeError('Service threads unavailable')
+    mode = setting()
+    target = wanted(mode)
+    if target is not None and (not effective <= target or any(not cpus(v) <= target for v in threads.values())):
+        raise RuntimeError('Service affinity does not match managed setting')
+    try:
+        gpu = cmd(['/usr/bin/nvidia-smi', '--query-gpu=index,memory.used,power.draw',
+                   '--format=csv,noheader,nounits'], 5)
+    except (OSError, subprocess.SubprocessError):
+        gpu = None
+    clients = bool(cmd(['/usr/bin/ss', '-H', '-tn', 'state', 'established', 'sport = :11434']))
+    models = api('/api/ps').get('models')
+    if not isinstance(models, list):
+        raise RuntimeError('Ollama model status unavailable')
+    return {'pid': pid, 'group': group, 'setting': mode, 'effective_cpus': sorted(effective),
+            'threads': threads, 'gpu': gpu, 'time': time.time(), 'active_clients': clients,
+            'models': [m.get('name', m.get('model')) for m in models]}
+
+
+def unload():
+    if api('/api/ps').get('models'):
+        api('/api/generate', {'model': MODEL, 'keep_alive': 0, 'stream': False}, 30)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if not api('/api/ps').get('models'):
+            return
+        time.sleep(1)
+    raise RuntimeError('Model unload timed out')
+
+
+def restart(old_pid):
+    cmd(['/usr/bin/systemctl', 'restart', UNIT], 60)
+    deadline = time.monotonic() + 45
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            result = status()
+            if result['pid'] == old_pid:
+                raise RuntimeError('Service PID did not change')
+            api('/api/version')
+            api('/api/ps')
+            return result
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            last = exc
+            time.sleep(1)
+    raise RuntimeError('Ollama health check timed out: {}'.format(last))
+
+
+def cycle(do_restart):
+    pid, _ = exclusive()
+    before = status()
+    stage = 'unload'
+    try:
+        unload()
+        stage = 'restart' if do_restart else 'verify'
+        after_unload = status()
+        current, _ = exclusive()
+        if current != pid:
+            raise RuntimeError('Service changed during unload')
+        after = restart(pid) if do_restart else after_unload
+    except Exception as exc:
+        print(json.dumps({'stage': stage, 'before': before, 'error': str(exc)}), file=sys.stderr)
+        raise
+    return {'before': before, 'after_unload': after_unload, 'after': after}
+
+
+def write_root(path, content, mode, validate=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix='.', dir=str(path.parent))
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.chmod(mode)
+        if validate:
+            cmd(['/usr/sbin/visudo', '-cf', str(temp)])
+        os.replace(str(temp), str(path))
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
+def managed(path):
+    if path.is_symlink():
+        raise RuntimeError('Refusing symlink: ' + str(path))
+    if path.exists():
+        info = path.stat()
+        if info.st_uid != 0 or info.st_mode & 0o022 or not path.read_text().startswith(MARK):
+            raise RuntimeError('Unmanaged or insecure file: ' + str(path))
+
+
+def setup(user, mode, remove=False):
+    policy = policy_text(user)
+    policy_path = POLICIES / ('rethinknav-ollama-' + user)
+    managed(policy_path)
+    managed(DROP)
+    if any(p != policy_path for p in POLICIES.glob('rethinknav-ollama-*')):
+        raise RuntimeError('Another ReThinkNav authorization exists')
+    target = wanted(mode)
+    pid, _ = exclusive()
+    if not DROP.exists() and target is not None:
+        state = cmd(['/usr/bin/systemctl', 'show', UNIT, '--property=CPUAffinity,AllowedCPUs'])
+        if any(line.split('=', 1)[1] for line in state.splitlines() if '=' in line):
+            raise RuntimeError('Existing service affinity requires manual review')
+    old_drop = DROP.read_text() if DROP.exists() else None
+    new_drop = None
+    if target is not None and not remove:
+        new_drop = (MARK + '# setting=' + mode + '\n[Service]\nCPUAffinity=\nCPUAffinity=' +
+                    ' '.join(map(str, sorted(target))) + '\nAllowedCPUs=' +
+                    ','.join(map(str, sorted(target))) + '\n')
+    try:
+        if new_drop != old_drop:
+            if new_drop is None:
+                DROP.unlink()
+            else:
+                write_root(DROP, new_drop, 0o644)
+            cmd(['/usr/bin/systemctl', 'daemon-reload'], 20)
+            unload()
+            restart(pid)
+        if not remove:
+            status()
+            if not policy_path.exists() or policy_path.read_text() != policy:
+                write_root(policy_path, policy, 0o440, validate=True)
+        elif policy_path.exists():
+            policy_path.unlink()
+    except Exception:
+        if new_drop != old_drop:
+            if old_drop is None:
+                if DROP.exists():
+                    DROP.unlink()
+            else:
+                write_root(DROP, old_drop, 0o644)
+            cmd(['/usr/bin/systemctl', 'daemon-reload'], 20)
+            print('Affinity configuration restored; check service state before restarting.', file=sys.stderr)
+        raise
+    return {'configured': 'removed' if remove else mode}
+
+
+def main():
+    if os.geteuid() != 0:
+        raise PermissionError('Root required')
+    args = sys.argv[1:]
+    if args == ['status']:
+        result = status()
+    elif args in (['cycle', '--confirm-exclusive-ollama'], ['unload', '--confirm-exclusive-ollama']):
+        result = cycle(args[0] == 'cycle')
+    elif len(args) == 4 and args[0] == 'setup' and args[3] == '--confirm-exclusive-ollama':
+        result = setup(args[1], args[2])
+    elif len(args) == 3 and args[0] == 'remove' and args[2] == '--confirm-exclusive-ollama':
+        result = setup(args[1], 'none', remove=True)
+        if Path(__file__).resolve() == HELPER and not list(POLICIES.glob('rethinknav-ollama-*')):
+            HELPER.unlink()
+    else:
+        raise ValueError('Unsupported operation')
+    print(json.dumps(result))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(str(exc), file=sys.stderr)
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            print(exc.stderr, file=sys.stderr)
+        sys.exit(1)

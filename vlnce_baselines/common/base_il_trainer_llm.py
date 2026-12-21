@@ -28,8 +28,8 @@ from vlnce_baselines.common.episode_resume import (
     write_experiment_manifest,
 )
 from vlnce_baselines.common.timeout_fallback import episode_rng, choose_waypoint, append_timeout_history
-from vlnce_baselines.common.navigator.joint import JointNavigator, JointError, apply_updates, loop_evidence, joint_waypoints, sensor_view
-from vlnce_baselines.common.navigator.prompts import JOINT_PARSE, JOINT_DECISION, JOINT_CONFIRM
+from vlnce_baselines.common.navigator.joint import JointNavigator, JointError, loop_evidence
+from vlnce_baselines.common.navigator.prompts import JOINT_PARSE, JOINT_DECISION, JOINT_LOOP_DECISION, JOINT_CONFIRM
 from habitat_baselines.common.base_il_trainer import BaseILTrainer
 from habitat_baselines.common.baseline_registry import baseline_registry
 from habitat_baselines.common.environments import get_env_class
@@ -155,7 +155,6 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         image_dict = {} 
         rgb_image_dict = {}
         depth_image_dict = {}
-        joint_views = self.config.get("NAVIGATION_MODE", "baseline") == "joint"
         rgb_index = 0
         depth_index = 0
         for key in observations.keys():
@@ -167,7 +166,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 if not os.path.exists(dir_name):
                     os.makedirs(dir_name)
                 image.save(image_path, format="JPEG")
-                rgb_image_dict[sensor_view(key) if joint_views else str(rgb_index)] = Image.open(image_path)
+                rgb_image_dict[str(rgb_index)] = Image.open(image_path)
                 rgb_index += 1
             if 'depth' in key:
                 image_path += f"{key}.jpg"
@@ -179,7 +178,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 if not os.path.exists(dir_name):
                     os.makedirs(dir_name)
                 image.save(image_path)
-                depth_image_dict[sensor_view(key) if joint_views else str(depth_index)] = Image.open(image_path)
+                depth_image_dict[str(depth_index)] = Image.open(image_path)
                 depth_index += 1
         for index in rgb_image_dict:
             image_dict[index] = {
@@ -196,7 +195,6 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         image_dict = {} 
         rgb_image_dict = {}
         depth_image_dict = {}
-        joint_views = self.config.get("NAVIGATION_MODE", "baseline") == "joint"
         rgb_index = 0
         depth_index = 0
         episode_dir = os.path.join(self.config.ARTIFACT_DIR, "images", str(current_episodes))
@@ -213,7 +211,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 os.makedirs(os.path.dirname(image_path), exist_ok=True)
                 image.save(image_path, format="JPEG")
                 print("--------------")
-                rgb_image_dict[sensor_view(key) if joint_views else str(rgb_index)] = Image.open(image_path)
+                rgb_image_dict[str(rgb_index)] = Image.open(image_path)
                 print("--------------")
                 rgb_index += 1
 
@@ -227,7 +225,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 image = Image.fromarray(depth_img)
                 os.makedirs(os.path.dirname(image_path), exist_ok=True)
                 image.save(image_path)
-                depth_image_dict[sensor_view(key) if joint_views else str(depth_index)] = Image.open(image_path)
+                depth_image_dict[str(depth_index)] = Image.open(image_path)
                 depth_index += 1
 
         for index in rgb_image_dict:
@@ -431,9 +429,9 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         }
         manifest["navigation"]["mode"] = "joint" if joint_mode else "baseline"
         if joint_mode:
-            manifest["navigation"].update(waypoint_mapping="predictor_nearest_v2", prediction="joint structured decision", completion_reformat=None,
+            manifest["navigation"].update(waypoint_mapping="legacy_30_degree_bins", prediction="joint structured decision", completion_reformat=None,
                                           history="full structured episode history", format_attempts=2,
-                                          stop_confirmation=False, min_stop_steps=6, loop_recovery="joint decision context")
+                                          stop_confirmation="before_step_6", min_stop_steps=6, loop_recovery="joint decision context")
         # Existing runs of an experiment must use the same navigation mode,
         # including runs that failed before creating their first result.
         experiment_artifacts = os.path.dirname(config.ARTIFACT_DIR)
@@ -586,7 +584,8 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             with open(os.path.join(config.ARTIFACT_DIR, "joint_events.jsonl"), "a", encoding="utf-8") as stream:
                 stream.write(json.dumps(event, ensure_ascii=False) + "\n")
         joint_navigator = (JointNavigator(navigator.llm, joint_event,
-                           {"initialize": JOINT_PARSE, "decision": JOINT_DECISION, "confirm": JOINT_CONFIRM})
+                           {"initialize": JOINT_PARSE, "decision": JOINT_DECISION,
+                            "decision_loop": JOINT_LOOP_DECISION, "confirm": JOINT_CONFIRM})
                            if joint_mode else None)
 
         # Per-step navigation and LLM telemetry.
@@ -720,20 +719,13 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     )
                 nav_logger.info("=========== Get WayPointData =========")
 
-                if joint_mode:
-                    candidates, viewpoint_images = joint_waypoints(batch_angles[-1], batch_distances[-1], images_list)
-                    radius_dict = {key: item["angle"] for key, item in candidates.items()}
-                    distance_dict = {key: item["distance"] for key, item in candidates.items()}
-                    joint_event(dict(episode_id=str(ep), step=current_step, phase="waypoints", candidates=candidates))
-                else:
-                    images_dict, radius_dict, distance_dict = self.construct_image_dicts(batch_distances[-1], batch_angles, images_list)
+                images_dict, radius_dict, distance_dict = self.construct_image_dicts(batch_distances[-1], batch_angles, images_list)
                 nav_logger.info("batch_angles: %s", batch_angles)
                 nav_logger.info("batch_distance: %s", batch_distances)
                 nav_logger.info("radius_dict: %s", radius_dict)
                 nav_logger.info("distance_dict: %s", distance_dict)
                 nav_logger.info("========== Get Observation ==========")
-                if not joint_mode:
-                    observation, observe_dict, viewpoint_images = navigator.observe_environment(nav_logger, current_step, images_dict)
+                observation, observe_dict, viewpoint_images = navigator.observe_environment(nav_logger, current_step, images_dict)
                 if fallback_enabled and not (radius_dict.keys() & distance_dict.keys() & observe_dict.keys()):
                     nav_logger.error("No waypoint candidates at episode %s step %s; stopping with episode pending", ep, current_step)
                     raise RuntimeError("No waypoint candidates; episode remains pending")
@@ -758,7 +750,8 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 try:
                     if joint_mode:
                         api_stage = "joint_decision"
-
+                        candidates = {str(key): {"angle": float(radius_dict[key]), "distance": float(distance_dict[key])}
+                                      for key in radius_dict.keys() & distance_dict.keys() & observe_dict.keys()}
                         if not candidates:
                             raise JointError("No valid waypoint candidates")
                         loop_flag, loop_info = navigator.detect_latest_loop_with_heading(nav_logger, position_history)
@@ -766,21 +759,12 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                         if loop_flag:
                             joint_event(dict(episode_id=str(ep), step=current_step, phase="loop", evidence=evidence))
                         movements = navigator.compute_relative_movements(nav_logger, position_history) if current_step else []
-                        decision = joint_navigator.decide(joint_state, joint_history, candidates, viewpoint_images,
-                                                          movements, evidence, ep, current_step)
-                        joint_state, changes = apply_updates(joint_state, decision["progress_updates"])
-                        joint_event(dict(episode_id=str(ep), step=current_step, phase="decision_result", decision=decision, changes=changes))
-                        if decision["stop_requested"]:
-                            if current_step >= 6:
-                                stop_flag = True
-                                nav_logger.info("Joint stop accepted (minimum 6 steps reached)")
-                            else:
-                                api_stage = "joint_decision_before_min_steps"
-                                decision = joint_navigator.decide(joint_state, joint_history, candidates, viewpoint_images,
-                                                                  movements, evidence, ep, current_step, force_move=True)
-                                joint_state, more_changes = apply_updates(joint_state, decision["progress_updates"])
-                                changes += more_changes
-                                joint_event(dict(episode_id=str(ep), step=current_step, phase="decision_result", decision=decision, changes=more_changes))
+                        def set_joint_stage(stage):
+                            nonlocal api_stage
+                            api_stage = stage
+                        joint_state, decision, changes, stop_flag = joint_navigator.decide_with_stop(
+                            joint_state, joint_history, candidates, viewpoint_images, movements,
+                            evidence, ep, current_step, set_joint_stage)
                         if not stop_flag:
                             next_vp, thought = str(decision["next_waypoint"]), decision["reason"]
                             position_history[-1].update(score=None, pred_vp=next_vp)
@@ -890,7 +874,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     }]
                     nav_logger.info(f"The final env action: {env_actions}")
                     outputs = envs.step(env_actions)                 
-                    curr_observe = None if joint_mode else observe_dict[next_vp]
+                    curr_observe = observe_dict[next_vp]
                     nav_logger.info("========== save history ==========")
                     if fallback_event is not None:
                         fallback_count += 1
@@ -899,7 +883,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                                                              curr_observe, random_move=True)
                     elif joint_mode:
                         after = envs.call_at(0, "get_agent_info", {})
-                        record = dict(episode_id=str(ep), step=current_step, selected_waypoint=next_vp, selected_candidate=candidates[next_vp],
+                        record = dict(episode_id=str(ep), step=current_step, selected_waypoint=next_vp,
                                       decision_reason=thought, position_before=current_position,
                                       heading_before=current_heading, position_after=after.get("position"),
                                       heading_after=after.get("heading"), action=env_actions[0],

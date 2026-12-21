@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location('batch_nothink_eval', ROOT / 'batch_nothink_eval.py')
+spec = importlib.util.spec_from_file_location('batch_eval', ROOT / 'batch_eval.py')
 batch = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(batch)
 
@@ -19,6 +19,21 @@ def line(episode):
 
 
 class BatchTests(unittest.TestCase):
+    def setUp(self):
+        patches = [
+            mock.patch.object(batch, 'source_fingerprint', return_value='test-source'),
+            mock.patch.object(batch, 'check_scheduler_provenance'),
+            mock.patch.object(batch.service, 'ensure_initialized'),
+            mock.patch.object(batch.service, 'verify_affinity', return_value={}),
+            mock.patch.object(batch.service, 'verify_ready'),
+            mock.patch.object(batch, 'KernelWatch'),
+            mock.patch.object(batch, 'process_identity', return_value=('S', 123456, 123456, 1)),
+            mock.patch.object(batch, 'group_members', return_value=[]),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
     def test_actual_results_are_valid_and_first_batch_follows_scenes(self):
         order = batch.ordered_targets()
         data, results = batch.read_results(batch.RESULTS, order)
@@ -84,7 +99,7 @@ class BatchTests(unittest.TestCase):
                            mock.patch.object(batch, 'monitor', return_value=None),
                            mock.patch.object(batch.subprocess, 'Popen', FakeProcess),
                            mock.patch.object(batch.os, 'killpg', side_effect=ProcessLookupError),
-                           mock.patch.object(batch, 'unload_model')]
+                           mock.patch.object(batch, 'between_batches')]
                 with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6] as unload:
                     if fail:
                         with self.assertRaisesRegex(ValueError, 'missing'):
@@ -173,7 +188,7 @@ class BatchTests(unittest.TestCase):
                                      'navigation_mode': 'joint', 'thinking': True})()
             with mock.patch.object(batch, 'ROOT', root), mock.patch.object(batch, 'ordered_targets', return_value=['1', '2', '3']), \
                  mock.patch.object(batch, 'monitor', return_value=None), mock.patch.object(batch.subprocess, 'Popen', FakeProcess), \
-                 mock.patch.object(batch.os, 'killpg', side_effect=ProcessLookupError), mock.patch.object(batch, 'unload_model'):
+                 mock.patch.object(batch.os, 'killpg', side_effect=ProcessLookupError), mock.patch.object(batch, 'between_batches'):
                 batch.run(args)
                 self.assertEqual(calls, [['1', '2'], ['3']])
                 before = result.read_bytes()
@@ -182,10 +197,91 @@ class BatchTests(unittest.TestCase):
                 self.assertEqual(result.read_bytes(), before)
 
     def test_unload_failure_stops_next_batch(self):
-        # The controller propagates unload_model errors rather than retrying a batch.
-        with mock.patch.object(batch.HTTP, 'open', side_effect=OSError('offline')):
+        args = type('Args', (), {'ollama_cpus': 'auto', 'restart_ollama': True})()
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(batch.service, 'cycle', side_effect=OSError('offline')):
             with self.assertRaisesRegex(OSError, 'offline'):
-                batch.unload_model()
+                batch.between_batches(args, Path(directory))
+
+    def test_timeout_deferral_and_single_batch_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = root / 'logs/eval_results/new/realtime_stats_rank0.jsonl'
+            calls = []
+            class FakeProcess:
+                pid = 123456
+                returncode = 0
+                def __init__(self, cmd, **kwargs):
+                    ids = cmd[cmd.index('--resume-episode-ids') + 1].split(',')
+                    calls.append(ids)
+                    with result.open('ab') as stream:
+                        for ep in ids:
+                            if ep != '2':
+                                stream.write(line(ep))
+                    if '2' in ids:
+                        with (result.parent / 'api_failures_rank0.jsonl').open('a') as stream:
+                            stream.write(json.dumps({'episode_id': '2', 'error_type': 'APITimeoutError'}) + '\n')
+                def poll(self):
+                    return 0
+            args = type('Args', (), {'batch_size': 2, 'rest_seconds': 0, 'python': 'fake',
+                                     'skip_episode_ids': '', 'experiment': 'new',
+                                     'navigation_mode': 'joint', 'thinking': True, 'max_batches': 1})()
+            with mock.patch.object(batch, 'ROOT', root), mock.patch.object(batch, 'ordered_targets', return_value=['1', '2', '3']), \
+                 mock.patch.object(batch, 'monitor'), mock.patch.object(batch.subprocess, 'Popen', FakeProcess), \
+                 mock.patch.object(batch, 'between_batches') as unload:
+                batch.run(args)
+                self.assertEqual(calls, [['1', '2']])
+                unload.assert_not_called()
+                self.assertEqual(set(batch.read_results(result, ['1', '2', '3'])[1]), {'1'})
+                self.assertEqual(batch.new_timeout_ids(result.parent / 'api_failures_rank0.jsonl', b''), {'2'})
+
+    def test_selected_subset_resume_and_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = root / 'logs/eval_results/new/realtime_stats_rank0.jsonl'
+            result.parent.mkdir(parents=True)
+            result.write_bytes(line('3'))
+            calls = []
+            class FakeProcess:
+                pid = 123456
+                returncode = 0
+                def __init__(self, cmd, **kwargs):
+                    ids = cmd[cmd.index('--resume-episode-ids') + 1].split(',')
+                    calls.append(ids)
+                    with result.open('ab') as stream:
+                        for episode in ids:
+                            if episode != '2':
+                                stream.write(line(episode))
+                    if '2' in ids:
+                        with (result.parent / 'api_failures_rank0.jsonl').open('a') as stream:
+                            stream.write(json.dumps({'episode_id': '2', 'error_type': 'APITimeoutError'}) + '\n')
+                def poll(self):
+                    return 0
+            args = type('Args', (), {'batch_size': 1, 'rest_seconds': 0, 'python': 'fake',
+                                     'skip_episode_ids': None, 'episode_ids': '4,2,3',
+                                     'experiment': 'new', 'navigation_mode': 'joint',
+                                     'thinking': True})()
+            original = result.read_bytes()
+            with mock.patch.object(batch, 'ROOT', root), \
+                 mock.patch.object(batch, 'ordered_targets', return_value=['1', '2', '3', '4']), \
+                 mock.patch.object(batch, 'validate_experiment'), mock.patch.object(batch, 'monitor'), \
+                 mock.patch.object(batch.subprocess, 'Popen', FakeProcess), \
+                 mock.patch.object(batch, 'between_batches') as recycle:
+                batch.run(args)
+                self.assertEqual(calls, [['2'], ['4']])
+                recycle.assert_called_once()
+                self.assertTrue(result.read_bytes().startswith(original))
+                self.assertEqual(set(batch.read_results(result, ['1', '2', '3', '4'])[1]), {'3', '4'})
+                manifest = next((root / 'logs/batch_scheduler').rglob('scheduler_manifest.json'))
+                self.assertEqual(json.loads(manifest.read_text())['selected_episode_ids'], ['2', '3', '4'])
+
+    def test_selected_ids_validation_and_explicit_skip(self):
+        args = type('Args', (), {'skip_episode_ids': '', 'episode_ids': '2,2'})()
+        with mock.patch.object(batch, 'ordered_targets', return_value=['1', '2']):
+            for value in ('2,2', '3', ''):
+                args.episode_ids = value
+                with self.assertRaises(ValueError):
+                    batch.run(args)
 
 
 if __name__ == '__main__':

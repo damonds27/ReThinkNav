@@ -15,7 +15,8 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
+import re
+import ollama_service as service
 
 ROOT = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('episode_resume', ROOT / 'vlnce_baselines/common/episode_resume.py')
@@ -23,10 +24,10 @@ resume = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(resume)
 load_episode_results = resume.load_episode_results
 EXPERIMENT = 'VL-nothink-batch-100-retry'
+DEFAULT_EXPERIMENT = 'VL-baseline-nothink-restart-100'
 MANIFEST = ROOT / 'logs/experiment_artifacts' / EXPERIMENT / '20261219_005511_109221/run_manifest.json'
 RESULTS = ROOT / 'logs/eval_results' / EXPERIMENT / 'realtime_stats_rank0.jsonl'
 MODEL = 'qwen3.8:27b'
-HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def ordered_targets(manifest_path=MANIFEST):
@@ -149,20 +150,88 @@ def monitor(path, stop):
         os.fsync(stream.fileno())
 
 
-def unload_model():
-    request = urllib.request.Request('http://127.0.0.1:11434/api/generate',
-        data=json.dumps({'model': MODEL, 'keep_alive': 0, 'stream': False}).encode(),
-        headers={'Content-Type': 'application/json'}, method='POST')
-    with HTTP.open(request, timeout=30) as response:
-        json.load(response)
-    deadline = time.monotonic() + 30
-    while True:
-        with HTTP.open('http://127.0.0.1:11434/api/ps', timeout=10) as response:
-            models = json.load(response)['models']
-        if not any(m.get('name') == MODEL or m.get('model') == MODEL for m in models):
-            return
-        if time.monotonic() >= deadline:
-            raise RuntimeError('Ollama did not confirm model unload')
+class KernelWatch:
+    """Read new kernel messages using a journal cursor for this boot."""
+    severe = re.compile(r'\bOops:|\bBUG:|hard\s+LOCKUP|soft\s+lockup|'
+                        r'rcu.*(?:stall|stuck)|NVRM:.*Xid|Kernel panic|'
+                        r'general protection fault|invalid opcode', re.I)
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.cursor = self.read(['-n', '1'])[1]
+
+    @staticmethod
+    def read(args):
+        output = service.command(['journalctl', '-b', '-k', '--no-pager',
+                                  '-o', 'cat', '--show-cursor'] + args, timeout=10)
+        match = re.search(r'^-- cursor: (.+)$', output, re.M)
+        if not match:
+            raise RuntimeError('Kernel journal cursor unavailable; cannot monitor safely')
+        return output[:match.start()], match.group(1)
+
+    def check(self):
+        messages, cursor = self.read(['--after-cursor', self.cursor])
+        self.cursor = cursor
+        bad = [line for line in messages.splitlines() if self.severe.search(line)]
+        if bad:
+            with (self.directory / 'kernel_alerts.log').open('a', encoding='utf-8') as stream:
+                stream.write(dt.datetime.now().astimezone().isoformat() + '\n')
+                stream.write('\n'.join(bad) + '\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            raise RuntimeError('New kernel or NVIDIA error; see kernel_alerts.log')
+
+
+def process_identity(pid):
+    try:
+        stat = Path('/proc/{}/stat'.format(pid)).read_text()
+        fields = stat[stat.rfind(')') + 2:].split()
+        return (fields[0], int(fields[2]), int(fields[3]), int(fields[19]))
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def group_members(pid, start):
+    """Check session and start time before signaling the group created by Popen."""
+    leader = process_identity(pid)
+    if leader and leader[3] != start:
+        raise RuntimeError('Process group leader PID was reused; refusing signal')
+    members = []
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdigit():
+            continue
+        ident = process_identity(int(entry.name))
+        if ident and ident[1] == pid and ident[2] == pid:
+            if ident[3] < start:
+                raise RuntimeError('Process group identity changed; refusing signal')
+            members.append((int(entry.name), ident[0]))
+    return members
+
+
+def stop_group(child, start):
+    # Ignore repeated interrupts while performing the bounded cleanup.
+    previous = {sig: signal.signal(sig, signal.SIG_IGN)
+                for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        for sig, grace in ((signal.SIGTERM, 15), (signal.SIGKILL, 5)):
+            child.poll()
+            members = group_members(child.pid, start)
+            if not members:
+                return
+            try:
+                os.killpg(child.pid, sig)
+            except ProcessLookupError:
+                return
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                child.poll()
+                if not group_members(child.pid, start):
+                    return
+                time.sleep(0.2)
+        raise RuntimeError('Evaluation process group remains; inspect before continuing')
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
         time.sleep(1)
 
 
@@ -207,7 +276,41 @@ def lock(path):
     return handle
 
 
+def source_fingerprint():
+    paths = [ROOT / 'run.py', ROOT / 'run_ReThinkNav.yaml', ROOT / 'batch_eval.py',
+             ROOT / 'ollama_service.py', ROOT / 'scripts/rethinknav-ollama', ROOT / 'habitat_extensions/task.py',
+             ROOT / 'vlnce_baselines/common/base_il_trainer_llm.py']
+    paths += sorted((ROOT / 'vlnce_baselines/common/navigator').glob('*.py'))
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(str(path.relative_to(ROOT)).encode() + b'\0')
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def check_scheduler_provenance(log_root, results, fingerprint):
+    if not results:
+        return
+    manifests = list(log_root.glob('*/scheduler_manifest.json'))
+    if not manifests:
+        raise ValueError('Existing results lack scheduler provenance; use a new experiment name')
+    for path in manifests:
+        if json.loads(path.read_text()).get('source_sha256') != fingerprint:
+            raise ValueError('Source version differs or is unknown in {}; use a new experiment name'.format(path))
+
+
+def between_batches(args, run_dir):
+    def record(phase, data):
+        with (run_dir / 'ollama_lifecycle.jsonl').open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps({'phase': phase, **data}) + '\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+    service.cycle(args.ollama_cpus, getattr(args, 'restart_ollama', True), record)
+
+
 def run(args):
+    if os.geteuid() == 0:
+        raise RuntimeError('Run the scheduler as a normal user')
     os.chdir(ROOT)
     order = ordered_targets()
     experiment = getattr(args, 'experiment', EXPERIMENT)
@@ -215,8 +318,16 @@ def run(args):
     thinking = getattr(args, 'thinking', False)
     results_path = RESULTS if experiment == EXPERIMENT else ROOT / 'logs/eval_results' / experiment / 'realtime_stats_rank0.jsonl'
     validate_experiment(experiment, navigation_mode, thinking, results_path)
-    skipped = (resume.select_episode_ids(args.skip_episode_ids, set(order))
-               if args.skip_episode_ids else set())
+    requested = getattr(args, 'episode_ids', None)
+    selected_ids = (resume.select_episode_ids(requested, set(order))
+                    if requested is not None else set(order))
+    if requested is not None and not requested.strip():
+        raise ValueError('episode-ids must contain at least one episode ID')
+    skip_arg = args.skip_episode_ids
+    if skip_arg is None:
+        skip_arg = '' if requested is not None else '810'
+    skipped = (resume.select_episode_ids(skip_arg, set(order)) if skip_arg else set())
+    run_order = [episode for episode in order if episode in selected_ids]
     deferred = set(skipped)
     failure_path = results_path.parent / 'api_failures_rank0.jsonl'
     # Use a separate controller lock: the evaluation itself locks its results file.
@@ -225,6 +336,11 @@ def run(args):
         with lock(str(results_path) + '.lock'):
             before, results = read_results(results_path, order)
         log_root = ROOT / 'logs/batch_scheduler' / experiment
+        fingerprint = source_fingerprint()
+        check_scheduler_provenance(log_root, results, fingerprint)
+        service.ensure_initialized(getattr(args, 'ollama_cpus', 'auto'),
+                                   getattr(args, 'confirm_exclusive_ollama', False),
+                                   not getattr(args, 'no_initialize_ollama', False))
         log_root.mkdir(parents=True, exist_ok=True)
         run_dir = log_root / dt.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         run_dir.mkdir()
@@ -235,7 +351,10 @@ def run(args):
                        'initial_results_sha256': hashlib.sha256(before).hexdigest(),
                        'batch_size': args.batch_size, 'rest_seconds': args.rest_seconds,
                        'model': MODEL, 'python': args.python, 'target_order': order,
-                        'skip_episode_ids': sorted(skipped, key=int)}, stream, indent=2)
+                       'source_sha256': fingerprint, 'restart_ollama': getattr(args, 'restart_ollama', True),
+                       'ollama_cpus': getattr(args, 'ollama_cpus', 'auto'),
+                       'selected_episode_ids': run_order,
+                       'skip_episode_ids': sorted(skipped, key=int)}, stream, indent=2)
             stream.write('\n')
             stream.flush()
             os.fsync(stream.fileno())
@@ -248,55 +367,60 @@ def run(args):
                 errors.append(error)
                 stop.set()
         thread = threading.Thread(target=run_monitor, daemon=True)
+        watch = KernelWatch(run_dir)
+        next_check = 0
+        def check_health():
+            nonlocal next_check
+            if errors:
+                raise RuntimeError('Resource monitor failed: {}'.format(errors[0]))
+            if time.monotonic() >= next_check:
+                watch.check()
+                service.verify_affinity(getattr(args, 'ollama_cpus', 'auto'))
+                next_check = time.monotonic() + 5
         thread.start()
         try:
             batch = 0
-            while any(episode not in results and episode not in deferred for episode in order):
-                if errors:
-                    raise RuntimeError('Resource monitor failed: {}'.format(errors[0]))
+            while any(episode not in results and episode not in deferred for episode in run_order):
+                check_health()
                 with lock(str(results_path) + '.lock'):
                     validate_experiment(experiment, navigation_mode, thinking, results_path)
                     current, checked = read_results(results_path, order)
                     if current != before:
                         raise RuntimeError('Results changed outside the batch scheduler')
                     failure_before = failure_path.read_bytes() if failure_path.exists() else b''
-                selected = [episode for episode in order if episode not in checked and episode not in deferred][:args.batch_size]
+                selected = [episode for episode in run_order if episode not in checked and episode not in deferred][:args.batch_size]
                 batch += 1
                 print('Batch {}: {} (completed {}/{})'.format(batch, ','.join(selected), len(results), len(order)), flush=True)
                 env = os.environ.copy()
                 env['RETHINK_RESUME_COUNT'] = str(len(results))
                 env.pop('RETHINK_EXPECT_NEXT', None)
                 child = None
+                start = None
                 with open(run_dir / ('batch_{:03d}.log'.format(batch)), 'x', encoding='utf-8') as log:
                     log.write('Selected IDs: {}\n'.format(','.join(selected)))
                     log.flush()
                     try:
                         child = subprocess.Popen(command(args.python, selected, experiment, navigation_mode, thinking), cwd=str(ROOT), env=env,
                                                  stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                        identity = process_identity(child.pid)
+                        if identity is None:
+                            raise RuntimeError('Cannot establish evaluation process identity')
+                        start = identity[3]
                         while child.poll() is None:
-                            if errors:
-                                raise RuntimeError('Resource monitor failed: {}'.format(errors[0]))
+                            check_health()
                             time.sleep(1)
                         code = child.returncode
                     except BaseException:
-                        if child is not None and child.poll() is None:
-                            os.killpg(child.pid, signal.SIGTERM)
-                            try:
-                                child.wait(timeout=15)
-                            except subprocess.TimeoutExpired:
-                                os.killpg(child.pid, signal.SIGKILL)
-                                child.wait()
+                        if child is not None and start is not None:
+                            stop_group(child, start)
                         raise
                     finally:
                         log.flush()
                         os.fsync(log.fileno())
                 if code != 0:
+                    stop_group(child, start)
                     raise RuntimeError('Batch {} exited with code {}; see its log'.format(batch, code))
-                try:
-                    os.killpg(child.pid, 0)
-                except ProcessLookupError:
-                    pass
-                else:
+                if group_members(child.pid, start):
                     raise RuntimeError('Batch process group still exists; inspect remaining simulator processes')
                 with open(run_dir / ('batch_{:03d}.log'.format(batch)), encoding='utf-8', errors='replace') as log:
                     if any('Stopping evaluation: local Ollama is unreachable' in line for line in log):
@@ -314,23 +438,29 @@ def run(args):
                     print('Deferred timed-out episodes: {}'.format(','.join(sorted(newly_deferred, key=int))), flush=True)
                 print('Batch complete: {}/{}; results SHA-256 {}'.format(
                     len(results), len(order), hashlib.sha256(before).hexdigest()), flush=True)
-                if not any(episode not in results and episode not in deferred for episode in order):
+                if not any(episode not in results and episode not in deferred for episode in run_order):
                     break
-                print('Unloading {} and resting {} seconds'.format(MODEL, args.rest_seconds), flush=True)
-                unload_model()
+                if getattr(args, 'max_batches', None) and batch >= args.max_batches:
+                    print('Batch limit reached; results saved.', flush=True)
+                    return
+                check_health()
+                print('Recycling Ollama and resting {} seconds'.format(args.rest_seconds), flush=True)
+                between_batches(args, run_dir)
                 deadline = time.monotonic() + args.rest_seconds
                 while time.monotonic() < deadline:
-                    if errors:
-                        raise RuntimeError('Resource monitor failed: {}'.format(errors[0]))
-                    time.sleep(min(1, deadline - time.monotonic()))
-            pending = [episode for episode in order if episode not in results]
+                    check_health()
+                    time.sleep(max(0, min(1, deadline - time.monotonic())))
+                check_health()
+                service.verify_ready(getattr(args, 'ollama_cpus', 'auto'))
+            pending = [episode for episode in run_order if episode not in results]
             if pending:
                 if not set(pending) <= deferred:
                     raise RuntimeError('Unexpected unfinished episodes: {}'.format(','.join(pending)))
                 print('Scheduled evaluation complete: {}/{}; deferred pending IDs: {}'.format(
                     len(results), len(order), ','.join(pending)), flush=True)
             else:
-                print('All {} target episodes have valid unique records.'.format(len(order)), flush=True)
+                print('All {} selected episodes have valid unique records ({} of {} full targets complete).'.format(
+                    len(run_order), len(results), len(order)), flush=True)
         finally:
             stop.set()
             thread.join(timeout=10)
@@ -338,22 +468,41 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--exp-name', dest='experiment', default=EXPERIMENT)
+    parser.add_argument('--exp-name', dest='experiment', default=DEFAULT_EXPERIMENT)
     parser.add_argument('--navigation-mode', choices=('baseline', 'joint'), default='baseline')
     parser.add_argument('--thinking', action='store_true')
-    parser.add_argument('--batch-size', type=int, default=10)
-    parser.add_argument('--rest-seconds', type=int, default=300)
-    parser.add_argument('--skip-episode-ids', default='',
-                        help='Comma-separated target IDs to defer; existing results are preserved')
+    parser.add_argument('--batch-size', type=int, default=5)
+    parser.add_argument('--rest-seconds', type=int, default=60)
+    parser.add_argument('--max-batches', type=int, help='Stop after this many completed batches')
+    restart = parser.add_mutually_exclusive_group()
+    restart.add_argument('--restart-ollama', dest='restart_ollama', action='store_true')
+    restart.add_argument('--no-restart-ollama', dest='restart_ollama', action='store_false')
+    parser.set_defaults(restart_ollama=True)
+    parser.add_argument('--ollama-cpus', default='auto', help='auto, none, or an online CPU list')
+    parser.add_argument('--confirm-exclusive-ollama', action='store_true',
+                        help='Confirm no other users or jobs use this Ollama service')
+    parser.add_argument('--no-initialize-ollama', action='store_true',
+                        help='Fail if the root helper or requested configuration is missing')
+    parser.add_argument('--initialize-only', action='store_true',
+                        help='Initialize or verify Ollama and exit before evaluation')
+    parser.add_argument('--episode-ids', default=None,
+                        help='Comma-separated target IDs for this run; full evaluation target stays unchanged')
+    parser.add_argument('--skip-episode-ids', default=None,
+                        help='Comma-separated IDs to defer; defaults to 810 only when no episode selection is given')
     parser.add_argument('--python', default=str(Path.home() / 'anaconda3/envs/opennav/bin/python'))
     args = parser.parse_args()
-    if args.batch_size <= 0 or args.rest_seconds < 0:
+    if args.batch_size <= 0 or args.rest_seconds < 0 or (args.max_batches is not None and args.max_batches <= 0):
         parser.error('batch-size must be positive and rest-seconds nonnegative')
     def terminate(signum, frame):
         raise KeyboardInterrupt('termination signal {}'.format(signum))
     signal.signal(signal.SIGTERM, terminate)
     try:
-        run(args)
+        if args.initialize_only:
+            service.ensure_initialized(args.ollama_cpus, args.confirm_exclusive_ollama,
+                                       not args.no_initialize_ollama)
+            print('Ollama initialization verified.', flush=True)
+        else:
+            run(args)
     except (Exception, KeyboardInterrupt) as error:
         print('Scheduler stopped: {}'.format(error or 'interrupted'), file=sys.stderr, flush=True)
         sys.exit(1)

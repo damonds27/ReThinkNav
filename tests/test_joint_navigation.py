@@ -2,6 +2,10 @@
 import importlib.util
 import json
 import math
+import ast
+import subprocess
+
+import numpy as np
 from pathlib import Path
 import unittest
 
@@ -9,6 +13,10 @@ path = Path(__file__).resolve().parents[1] / 'vlnce_baselines/common/navigator/j
 spec = importlib.util.spec_from_file_location('joint', path)
 joint = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(joint)
+prompt_path = path.parent / 'prompts.py'
+prompt_spec = importlib.util.spec_from_file_location('joint_prompts', prompt_path)
+prompts = importlib.util.module_from_spec(prompt_spec)
+prompt_spec.loader.exec_module(prompts)
 
 
 class FakeClient:
@@ -108,35 +116,78 @@ class JointTests(unittest.TestCase):
             self.assertEqual(len(record['position_before']), 3)
             self.assertEqual(len(record['position_after']), 3)
 
-    def test_predictor_mapping_all_bins(self):
-        views = {str(i): {'rgb': i} for i in range(12)}
-        for i in range(120):
-            angle = 2 * math.pi - math.radians(3 * i)
-            candidates, images = joint.joint_waypoints([angle], [1.25], views)
-            self.assertEqual(images['0'], (-((i + 5) // 10)) % 12)
-            self.assertEqual(candidates['0']['angle'], angle)
-        self.assertEqual(joint.sensor_view('rgb'), '0')
-        self.assertEqual(joint.sensor_view('rgb_330.0'), '11')
-        self.assertEqual(joint.sensor_view('depth_30.0'), '1')
+    def test_legacy_mapping_boundaries_and_candidate_overwrite(self):
+        root = Path(__file__).resolve().parents[1]
+        current = (root / 'vlnce_baselines/common/base_il_trainer_llm.py').read_text()
+        reference = subprocess.check_output(
+            ['git', 'show', '9c92ad7:vlnce_baselines/common/base_il_trainer_llm.py'],
+            cwd=str(root), text=True)
 
-    def test_overlapping_candidates_keep_actions_and_share_images(self):
-        views = {str(i): {'rgb': i} for i in range(12)}
-        angles = list(map(math.radians, [183, 66, 48, 33, 18]))
-        distances = [1.25, .75, 1., .75, 2.75]
-        candidates, images = joint.joint_waypoints(angles, distances, views)
-        self.assertEqual(list(images.values()), [6, 2, 2, 1, 1])
-        self.assertEqual([c['distance'] for c in candidates.values()], distances)
-        self.assertEqual(candidates['0']['turn_deg'], -177)
-        self.assertEqual(candidates['4']['direction'], 'left')
+        def load_mapping(source):
+            module = ast.parse(source)
+            trainer = next(node for node in module.body if isinstance(node, ast.ClassDef)
+                           and node.name == 'BaseVLNCETrainerLLM')
+            function = next(node for node in trainer.body if isinstance(node, ast.FunctionDef)
+                            and node.name == 'construct_image_dicts')
+            isolated = ast.Module(body=[function], type_ignores=[])
+            scope = {'np': np}
+            exec(compile(isolated, '<mapping>', 'exec'), scope)
+            return scope['construct_image_dicts']
+
+        actual, legacy = load_mapping(current), load_mapping(reference)
+        images = {str(i): {'rgb': 'rgb{}'.format(i), 'depth': 'depth{}'.format(i)}
+                  for i in range(12)}
+        for degrees, expected in [(0, '0'), (3, '1'), (15, '1'), (30, '1'),
+                                  (33, '2'), (330, '11'), (333, '0'), (360, '0')]:
+            # Values passed to the real implementation decide floating-point boundaries.
+            angle = math.radians(degrees)
+            result = actual(None, [1.0], [[angle]], images)
+            self.assertEqual(result, legacy(None, [1.0], [[angle]], images))
+            self.assertEqual(list(result[0]), [expected])
+            self.assertEqual(result[0][next(iter(result[0]))],
+                             images[next(iter(result[0]))])
+        angles = [math.radians(3), math.radians(18)]
+        image_map, radii, distances = actual(None, [0.5, 2.0], [angles], images)
+        self.assertEqual(list(image_map), ['1'])
+        self.assertEqual(radii['1'], angles[1])
+        self.assertEqual(distances['1'], 2.0)
+        self.assertEqual(image_map['1']['rgb'], 'rgb1')
+
+        # Both execution modes share the same construction and observation calls.
+        tree = ast.parse(current)
+        eval_method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                           and node.name == '_eval_llm')
+        constructs = [node for node in ast.walk(eval_method) if isinstance(node, ast.Call)
+                      and isinstance(node.func, ast.Attribute)
+                      and node.func.attr == 'construct_image_dicts']
+        observations = [node for node in ast.walk(eval_method) if isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == 'observe_environment']
+        self.assertEqual((len(constructs), len(observations)), (1, 1))
+        parents = {child: parent for parent in ast.walk(eval_method)
+                   for child in ast.iter_child_nodes(parent)}
+        for call in constructs + observations:
+            node = call
+            while node in parents:
+                node = parents[node]
+                if isinstance(node, ast.If):
+                    self.assertNotIn('joint_mode', ast.dump(node.test))
+        candidates = {key: {'angle': float(radii[key]), 'distance': float(distances[key])}
+                      for key in radii.keys() & distances.keys() & image_map.keys()}
+        self.assertEqual(set(candidates), set(image_map))
+        self.assertEqual(candidates['1']['angle'], angles[1])
+
+    def test_legacy_decision_image_mapping(self):
         client = FakeClient([self.move])
-        nav = joint.JointNavigator(client, lambda e: None, {'decision': 'prompt'})
-        decision = nav.decide(self.state, [], candidates, images, [], None, 40, 5)
+        nav = joint.JointNavigator(client, lambda event: None, {'decision': 'prompt'})
+        nav.decide(self.state, [], self.candidates, self.images, [], None, 40, 5)
         _, payload, pixels, fmt = client.inputs[0]
-        self.assertEqual(pixels, [6, 2, 1])
-        self.assertEqual([m['image'] for m in payload['image_mapping']], [1, 2, 2, 3, 3])
+        self.assertNotIn('geometry', payload)
+        self.assertEqual(pixels, ['view0', 'view3'])
+        self.assertEqual(payload['image_mapping'],
+                         [{'image': 1, 'waypoint': '0'}, {'image': 2, 'waypoint': '3'}])
         self.assertEqual(fmt['json_schema']['schema']['anyOf'][0]['properties']['next_waypoint']['enum'],
-                         ['0', '1', '2', '3', '4'])
-        self.assertEqual(candidates[decision['next_waypoint']]['angle'], angles[3])
+                         ['0', '3'])
 
     def test_dynamic_schema(self):
         payload = {'task_state': self.state, 'candidates': [{'id': '3'}], 'force_move': True}
@@ -153,6 +204,116 @@ class JointTests(unittest.TestCase):
         self.assertEqual(joint.loop_evidence({'matched_step': 2}, history)['records'], history)
         with self.assertRaises(ValueError):
             joint.validate_decision(dict(self.move, progress_updates=self.move['progress_updates'] * 2), self.state, self.candidates)
+
+    def test_decision_prompt_switch_and_loop_inputs(self):
+        history = [{'step': 2, 'selected_waypoint': '0', 'position_after': [1, 2, 3],
+                    'observation_ref': 'images/2', 'execution_status': 'environment_step_returned'}]
+        evidence = joint.loop_evidence({'matched_step': 2, 'distance': 0.2}, history)
+        events = []
+        client = FakeClient([self.move, self.move, self.move])
+        nav = joint.JointNavigator(client, events.append,
+                                   {'decision': 'normal prompt', 'decision_loop': 'loop prompt'})
+        for loop in (None, evidence, joint.loop_evidence({'matched_step': 1}, [])):
+            before = len(client.inputs)
+            nav.decide(self.state, history, self.candidates, self.images,
+                       ['relative movement'], loop, 7, 3)
+            self.assertEqual(len(client.inputs) - before, 1)
+        self.assertEqual([item[0] for item in client.inputs],
+                         ['normal prompt', 'loop prompt', 'loop prompt'])
+        payload = client.inputs[1][1]
+        self.assertEqual(payload['instruction'], self.instruction)
+        self.assertEqual(payload['task_state'], self.state)
+        self.assertEqual(payload['history'], history)
+        self.assertEqual(payload['loop_evidence'], evidence)
+        self.assertEqual(payload['relative_movements'], ['relative movement'])
+        self.assertEqual(payload['image_mapping'],
+                         [{'image': 1, 'waypoint': '0'}, {'image': 2, 'waypoint': '3'}])
+        self.assertEqual(client.inputs[1][2], ['view0', 'view3'])
+        self.assertFalse(client.inputs[2][1]['loop_evidence']['history_available'])
+        self.assertEqual([event['prompt'] for event in events],
+                         ['decision', 'decision_loop', 'decision_loop'])
+
+    def test_actual_prompts_with_schema_and_images(self):
+        events = []
+        client = FakeClient([self.parsed, self.move, self.move])
+        nav = joint.JointNavigator(client, events.append,
+            {'initialize': prompts.JOINT_PARSE, 'decision': prompts.JOINT_DECISION,
+             'decision_loop': prompts.JOINT_LOOP_DECISION})
+        state = nav.initialize(self.instruction, 7)
+        evidence = joint.loop_evidence({'matched_step': 0}, [])
+        nav.decide(state, [], self.candidates, self.images, [], None, 7, 0)
+        nav.decide(state, [], self.candidates, self.images, [], evidence, 7, 1)
+        self.assertEqual([entry[0] for entry in client.inputs],
+                         [prompts.JOINT_PARSE, prompts.JOINT_DECISION, prompts.JOINT_LOOP_DECISION])
+        self.assertEqual(client.inputs[0][1], {'instruction': self.instruction})
+        self.assertIsNone(client.inputs[0][2])
+        for _, payload, images, schema in client.inputs[1:]:
+            self.assertEqual(images, ['view0', 'view3'])
+            self.assertEqual([entry['id'] for entry in payload['candidates']], ['0', '3'])
+            self.assertEqual(schema['json_schema']['name'], 'joint_decision')
+        self.assertIn('not historical images you can see', prompts.JOINT_LOOP_DECISION)
+
+    def test_loop_prompt_allows_stop_and_force_move_uses_same_prompt(self):
+        stop = dict(self.move, next_waypoint=None, stop_requested=True)
+        client = FakeClient([stop, self.move])
+        nav = joint.JointNavigator(client, lambda event: None,
+                                   {'decision': 'normal', 'decision_loop': 'loop'})
+        loop = {'match': {'matched_step': 0}, 'history_available': False, 'records': []}
+        self.assertTrue(nav.decide(self.state, [], self.candidates, self.images, [], loop, 7, 1)['stop_requested'])
+        self.assertFalse(nav.decide(self.state, [], self.candidates, self.images, [], loop, 7, 1,
+                                    force_move=True)['stop_requested'])
+        self.assertEqual([item[0] for item in client.inputs], ['loop', 'loop'])
+        self.assertTrue(client.inputs[1][1]['force_move'])
+
+    def test_stop_flow_call_counts_and_records(self):
+        stop = dict(self.move, next_waypoint=None, stop_requested=True)
+        loop = {'match': {'matched_step': 0}, 'history_available': False, 'records': []}
+        cases = [
+            (2, None, [self.move], False, ['normal'], None),
+            (2, None, [stop, {'confirm_stop': True, 'reason': 'target visible'}],
+             True, ['normal', 'confirm'], True),
+            (2, loop, [stop, {'confirm_stop': False, 'reason': 'uncertain'}, self.move],
+             False, ['loop', 'confirm', 'loop'], False),
+            (6, None, [stop], True, ['normal'], None),
+            (7, loop, [stop], True, ['loop'], None),
+        ]
+        for step, evidence, responses, accepted, prompts, confirmed in cases:
+            with self.subTest(step=step, confirmed=confirmed):
+                events, stages = [], []
+                client = FakeClient(responses)
+                nav = joint.JointNavigator(client, events.append,
+                    {'decision': 'normal', 'decision_loop': 'loop', 'confirm': 'confirm'})
+                state, decision, changes, stopped = nav.decide_with_stop(
+                    self.state, [], self.candidates, self.images, [], evidence, 7, step, stages.append)
+                self.assertEqual(stopped, accepted)
+                self.assertEqual([item[0] for item in client.inputs], prompts)
+                self.assertEqual(len(client.inputs), len(responses))
+                confirmation = [item for item in events if item['phase'] == 'stop_confirmation']
+                self.assertEqual(len(confirmation), int(confirmed is not None))
+                if confirmed is not None:
+                    self.assertEqual(confirmation[0]['result']['confirm_stop'], confirmed)
+                    payload, images = client.inputs[1][1:3]
+                    self.assertEqual(payload['instruction'], self.instruction)
+                    self.assertEqual(payload['final_stop_requirement'], 'Stop by table.')
+                    self.assertEqual(images, ['view0', 'view3'])
+                if confirmed is False:
+                    self.assertTrue(client.inputs[-1][1]['force_move'])
+                    self.assertEqual(decision['next_waypoint'], '3')
+                    self.assertTrue(events[-1]['after_stop_rejection'])
+                    self.assertEqual(stages[-1], 'joint_decision_after_stop_rejection')
+
+    def test_invalid_confirmation_leaves_episode_pending(self):
+        stop = dict(self.move, next_waypoint=None, stop_requested=True)
+        events, stages = [], []
+        client = FakeClient([stop, 'invalid'])
+        nav = joint.JointNavigator(client, events.append,
+                                   {'decision': 'normal', 'confirm': 'confirm'})
+        with self.assertRaises(joint.JointError):
+            nav.decide_with_stop(self.state, [], self.candidates, self.images, [], None, 7, 2,
+                                 stages.append)
+        self.assertEqual(len(client.inputs), 2)
+        self.assertEqual(stages[-1], 'joint_stop_confirm')
+        self.assertFalse(events[-1]['success'])
 
 
 if __name__ == '__main__':
