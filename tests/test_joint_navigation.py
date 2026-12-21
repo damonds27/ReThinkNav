@@ -32,6 +32,7 @@ class JointTests(unittest.TestCase):
     def setUp(self):
         self.instruction = 'Leave the sauna, enter the pool room, and stop near the lounge chairs.'
         self.parsed = {
+            'visual_goal': 'The lounge chair area near the end of the pool',
             'global_goal': {
                 'destination': 'the area near the lounge chairs at the pool',
                 'visual_target': ['lounge chairs', 'swimming pool'],
@@ -61,6 +62,7 @@ class JointTests(unittest.TestCase):
             joint.json_object('text {"value": 1}')
 
     def test_global_goal_and_ordered_stages_are_parsed(self):
+        self.assertEqual(self.state['visual_goal'], self.parsed['visual_goal'])
         self.assertEqual(self.state['global_goal'], self.parsed['global_goal'])
         self.assertEqual(len(self.state['navigation_stages']), 2)
         self.assertEqual(self.state['navigation_stages'][0]['status'], 'pending')
@@ -73,6 +75,9 @@ class JointTests(unittest.TestCase):
         invalid = dict(self.parsed)
         invalid['navigation_stages'] = [dict(self.parsed['navigation_stages'][0], id=0),
                                         dict(self.parsed['navigation_stages'][1], id=0)]
+        with self.assertRaises(ValueError):
+            joint.parse_instruction(self.instruction, invalid)
+        invalid = dict(self.parsed, visual_goal=' ')
         with self.assertRaises(ValueError):
             joint.parse_instruction(self.instruction, invalid)
         invalid = dict(self.parsed)
@@ -145,15 +150,19 @@ class JointTests(unittest.TestCase):
         self.assertFalse(evidence['history_available'])
         self.assertEqual(evidence['records'], [])
 
-    def test_stop_confirmation_uses_global_goal(self):
-        client = FakeClient([{'confirm_stop': True, 'reason': 'goal-area landmarks and route agree'}])
-        nav = joint.JointNavigator(client, lambda event: None, {'confirm': 'confirm prompt'})
-        result = nav.confirm(self.state, [], self.candidates, self.images, 7, 5)
-        self.assertTrue(result['confirm_stop'])
+    def test_goal_verification_uses_visual_goal_and_all_current_views(self):
+        client = FakeClient([{'status': 'DONE', 'evidence': 'lounge chairs are nearby in the right-side panorama'}])
+        nav = joint.JointNavigator(client, lambda event: None,
+                                   {'goal_verification': prompts.JOINT_GOAL_VERIFICATION})
+        result = nav.verify_goal(self.state, self.candidates, self.images, 7, 5)
+        self.assertEqual(result['status'], 'DONE')
         payload = client.inputs[0][1]
-        self.assertEqual(payload['global_goal'], self.state['global_goal'])
-        self.assertEqual(payload['navigation_stages'], self.state['navigation_stages'])
-        self.assertNotIn('final_stop_requirement', payload)
+        self.assertEqual(payload['visual_goal'], self.state['visual_goal'])
+        self.assertNotIn('instruction', payload)
+        self.assertNotIn('global_goal', payload)
+        self.assertEqual(client.inputs[0][2], ['view0', 'view3'])
+        self.assertIn('left, right, behind, or obliquely', prompts.JOINT_GOAL_VERIFICATION)
+        self.assertIn('does NOT need to be directly ahead, centered', prompts.JOINT_GOAL_VERIFICATION)
 
     def test_force_move_rejects_stop(self):
         stop = {'progress_updates': [], 'current_objective': 'continue toward goal',
@@ -161,33 +170,62 @@ class JointTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             joint.validate_decision(stop, self.state, self.candidates, force_move=True)
 
-    def test_stop_flow_keeps_confirmation_and_step_threshold(self):
-        stop = dict(self.move, progress_updates=[], next_waypoint=None, stop_requested=True)
-        confirm = {'confirm_stop': True, 'reason': 'goal area reached'}
+    def test_uncertain_final_stage_verifies_before_executing_move(self):
+        uncertain_move = dict(self.move, progress_updates=[
+            {'stage_id': 1, 'status': 'uncertain',
+             'evidence': 'lounge chairs appear nearby in the current panoramic views'}
+        ])
+        verify_not_done = {'status': 'NOT_DONE', 'evidence': 'lounge chairs remain distant'}
         events, stages = [], []
-        client = FakeClient([stop, confirm])
-        nav = joint.JointNavigator(client, events.append, {'decision': 'normal', 'confirm': 'confirm'})
+        client = FakeClient([uncertain_move, verify_not_done])
+        nav = joint.JointNavigator(client, events.append, {
+            'decision': 'normal', 'goal_verification': 'verify'
+        })
         state, decision, changes, stopped = nav.decide_with_stop(
-            self.state, [], self.candidates, self.images, [], None, 7, 2, stages.append)
-        self.assertTrue(stopped)
-        self.assertEqual([call[0] for call in client.inputs], ['normal', 'confirm'])
-        self.assertEqual(client.inputs[1][1]['global_goal'], self.state['global_goal'])
-        self.assertEqual(stages, ['joint_decision', 'joint_stop_confirm'])
+            self.state, [], self.candidates, self.images, [], None, 7, 5, stages.append)
+        self.assertFalse(stopped)
+        self.assertEqual(decision['next_waypoint'], '3')
+        self.assertEqual([call[0] for call in client.inputs], ['normal', 'verify'])
+        self.assertEqual(stages, ['joint_decision', 'joint_goal_verification'])
+        self.assertEqual(events[-1]['phase'], 'goal_verification_result')
 
+    def test_goal_verification_done_stops_without_moving(self):
+        uncertain_move = dict(self.move, progress_updates=[
+            {'stage_id': 1, 'status': 'uncertain',
+             'evidence': 'the target landmark may already be nearby'}
+        ])
+        verify_done = {'status': 'DONE', 'evidence': 'the lounge chairs are nearby in a side view'}
         events, stages = [], []
-        client = FakeClient([stop])
-        nav = joint.JointNavigator(client, events.append, {'decision': 'normal'})
+        client = FakeClient([uncertain_move, verify_done])
+        nav = joint.JointNavigator(client, events.append, {
+            'decision': 'normal', 'goal_verification': 'verify'
+        })
         _, _, _, stopped = nav.decide_with_stop(
-            self.state, [], self.candidates, self.images, [], None, 7, 6, stages.append)
+            self.state, [], self.candidates, self.images, [], None, 7, 5, stages.append)
         self.assertTrue(stopped)
-        self.assertEqual(len(client.inputs), 1)
-        self.assertEqual(events[-1]['reason'], 'step_threshold')
+        self.assertEqual(len(client.inputs), 2)
+        self.assertEqual(events[-1]['reason'], 'goal_verified')
+
+    def test_rejected_stop_requests_fresh_forced_move(self):
+        stop = dict(self.move, progress_updates=[], next_waypoint=None, stop_requested=True)
+        verify_not_done = {'status': 'NOT_DONE', 'evidence': 'the destination is still distant'}
+        forced_move = dict(self.move, progress_updates=[])
+        client = FakeClient([stop, verify_not_done, forced_move])
+        nav = joint.JointNavigator(client, lambda event: None, {
+            'decision': 'normal', 'goal_verification': 'verify'
+        })
+        _, decision, _, stopped = nav.decide_with_stop(
+            self.state, [], self.candidates, self.images, [], None, 7, 5, lambda stage: None)
+        self.assertFalse(stopped)
+        self.assertEqual(decision['next_waypoint'], '3')
+        self.assertEqual(client.inputs[2][3]['json_schema']['schema']['properties']['stop_requested']['enum'], [False])
 
     def test_actual_prompt_bindings_and_loop_prompt_are_wired(self):
         client = FakeClient([self.parsed, self.move, self.move])
         nav = joint.JointNavigator(client, lambda event: None, {
             'initialize': prompts.JOINT_PARSE, 'decision': prompts.JOINT_DECISION,
-            'decision_loop': prompts.JOINT_LOOP_DECISION
+            'decision_loop': prompts.JOINT_LOOP_DECISION,
+            'goal_verification': prompts.JOINT_GOAL_VERIFICATION
         })
         state = nav.initialize(self.instruction, 7)
         evidence = joint.loop_evidence({'matched_step': 0}, [])
