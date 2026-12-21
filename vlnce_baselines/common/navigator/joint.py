@@ -27,36 +27,36 @@ def json_object(text):
 
 
 def parse_instruction(instruction, value):
-    tasks, stop = value.get('tasks'), value.get('final_stop_requirement')
-    if not isinstance(tasks, list) or not tasks or not isinstance(stop, str) or not stop.strip() or stop not in instruction:
-        raise ValueError('missing tasks or untraceable stop requirement')
-    covered = [False] * len(instruction)
-    seen = set()
-    for task in tasks:
-        if not isinstance(task, dict) or type(task.get('id')) is not int or task['id'] in seen:
-            raise ValueError('task IDs must be unique integers')
-        source, objective = task.get('source'), task.get('objective')
-        if not isinstance(source, str) or not source.strip() or not isinstance(objective, str) or not objective.strip():
-            raise ValueError('task source and objective required')
-        starts = [m.start() for m in re.finditer(re.escape(source), instruction)]
-        if not starts:
-            raise ValueError('source is not a literal instruction span')
-        for start in starts:
-            for index in range(start, start + len(source)):
-                covered[index] = True
-        seen.add(task['id'])
-    # The separately validated stop requirement also covers original text.
-    for match in re.finditer(re.escape(stop), instruction):
-        for index in range(match.start(), match.end()):
-            covered[index] = True
-    # Preserve omitted original text as explicit context instead of aborting navigation.
-    uncovered = [m.group() for m in re.finditer(r'\S+', instruction)
-                 if any(instruction[i].isalnum() and not covered[i]
-                        for i in range(m.start(), m.end()))]
-    return {'instruction': instruction, 'final_stop_requirement': stop,
-            'uncovered_instruction_tokens': uncovered,
-            'tasks': [dict(id=t['id'], source=t['source'], objective=t['objective'], status='pending', evidence=None)
-                      for t in tasks]}
+    goal = value.get('global_goal')
+    stages = value.get('navigation_stages')
+    ambiguities = value.get('ambiguities')
+    if not isinstance(goal, dict) or not isinstance(stages, list) or not stages:
+        raise ValueError('global goal and navigation stages are required')
+    destination, visual_target, completion = (goal.get('destination'), goal.get('visual_target'),
+                                               goal.get('completion_condition'))
+    if not all(isinstance(item, str) and item.strip() for item in (destination, completion)):
+        raise ValueError('global destination and completion condition are required')
+    if not isinstance(visual_target, list) or not all(isinstance(item, str) and item.strip() for item in visual_target):
+        raise ValueError('visual_target must contain non-empty strings')
+    if not isinstance(ambiguities, list) or not all(isinstance(item, str) for item in ambiguities):
+        raise ValueError('ambiguities must be a list of strings')
+    seen, parsed_stages = set(), []
+    for stage in stages:
+        if not isinstance(stage, dict) or type(stage.get('id')) is not int or stage['id'] in seen:
+            raise ValueError('stage IDs must be unique integers')
+        objective, cues = stage.get('objective'), stage.get('visual_cues')
+        if not isinstance(objective, str) or not objective.strip():
+            raise ValueError('stage objective is required')
+        if not isinstance(cues, list) or not all(isinstance(item, str) and item.strip() for item in cues):
+            raise ValueError('visual_cues must contain non-empty strings')
+        seen.add(stage['id'])
+        parsed_stages.append(dict(id=stage['id'], objective=objective, visual_cues=cues,
+                                  status='pending', evidence=None))
+    parsed_stages.sort(key=lambda item: item['id'])
+    return {'instruction': instruction,
+            'global_goal': {'destination': destination, 'visual_target': visual_target,
+                            'completion_condition': completion},
+            'navigation_stages': parsed_stages, 'ambiguities': ambiguities}
 
 
 def validate_decision(value, state, candidates, force_move=False):
@@ -65,29 +65,32 @@ def validate_decision(value, state, candidates, force_move=False):
         raise ValueError('updates and boolean stop_requested required')
     if not isinstance(value.get('reason'), str) or not value['reason'].strip() or not isinstance(value.get('current_objective'), str) or not value['current_objective'].strip():
         raise ValueError('objective and reason required')
-    ids = {t['id'] for t in state['tasks']}
-    seen = set()
+    ids, seen = {stage['id'] for stage in state['navigation_stages']}, set()
     for update in updates:
-        if not isinstance(update, dict) or type(update.get('task_id')) is not int or update['task_id'] not in ids or update['task_id'] in seen:
-            raise ValueError('unknown or duplicate task ID')
+        if not isinstance(update, dict) or type(update.get('stage_id')) is not int or update['stage_id'] not in ids or update['stage_id'] in seen:
+            raise ValueError('unknown or duplicate stage ID')
         if update.get('status') not in ('pending', 'uncertain', 'done') or not isinstance(update.get('evidence'), str) or not update['evidence'].strip():
-            raise ValueError('invalid task status or evidence')
-        seen.add(update['task_id'])
+            raise ValueError('invalid stage status or evidence')
+        seen.add(update['stage_id'])
     if force_move and value['stop_requested']:
         raise ValueError('a rejected stop requires a new movement decision')
-    if not value['stop_requested'] and str(value.get('next_waypoint')) not in candidates:
+    if value['stop_requested']:
+        if value.get('next_waypoint') is not None:
+            raise ValueError('next_waypoint must be null when stopping')
+    elif str(value.get('next_waypoint')) not in candidates:
         raise ValueError('waypoint is not a current candidate')
     return value
 
 
 def apply_updates(state, updates):
     updated = deepcopy(state)
-    by_id = {task['id']: task for task in updated['tasks']}
+    by_id = {stage['id']: stage for stage in updated['navigation_stages']}
     changes = []
     for update in updates:
-        task = by_id[update['task_id']]
-        changes.append({'task_id': task['id'], 'previous_status': task['status'], 'status': update['status'], 'evidence': update['evidence']})
-        task['status'], task['evidence'] = update['status'], update['evidence']
+        stage = by_id[update['stage_id']]
+        changes.append({'stage_id': stage['id'], 'previous_status': stage['status'],
+                        'status': update['status'], 'evidence': update['evidence']})
+        stage['status'], stage['evidence'] = update['status'], update['evidence']
     return updated, changes
 
 
@@ -105,20 +108,23 @@ def object_schema(properties):
 
 
 def response_schema(phase, payload):
-    string = {'type': 'string'}
-    boolean = {'type': 'boolean'}
+    string, boolean = {'type': 'string'}, {'type': 'boolean'}
     if phase == 'initialize':
         schema = object_schema({
-            'tasks': {'type': 'array', 'items': object_schema({
-                'id': {'type': 'integer'}, 'source': string, 'objective': string})},
-            'final_stop_requirement': string})
+            'global_goal': object_schema({
+                'destination': string, 'visual_target': {'type': 'array', 'items': string},
+                'completion_condition': string}),
+            'navigation_stages': {'type': 'array', 'items': object_schema({
+                'id': {'type': 'integer'}, 'objective': string,
+                'visual_cues': {'type': 'array', 'items': string}})},
+            'ambiguities': {'type': 'array', 'items': string}})
     elif phase == 'decision':
-        ids = [task['id'] for task in payload['task_state']['tasks']]
+        ids = [stage['id'] for stage in payload['navigation_state']['navigation_stages']]
         waypoints = [str(candidate['id']) for candidate in payload['candidates']]
         force_move = payload['force_move']
         common = {
             'progress_updates': {'type': 'array', 'items': object_schema({
-                'task_id': {'type': 'integer', 'enum': ids},
+                'stage_id': {'type': 'integer', 'enum': ids},
                 'status': {'type': 'string', 'enum': ['pending', 'uncertain', 'done']},
                 'evidence': string})},
             'current_objective': string, 'reason': string}
@@ -133,6 +139,8 @@ def response_schema(phase, payload):
         raise ValueError('unknown joint phase')
     return {'type': 'json_schema', 'json_schema': {
         'name': 'joint_' + phase, 'strict': True, 'schema': schema}}
+
+
 
 
 class JointNavigator:
@@ -171,7 +179,7 @@ class JointNavigator:
 
     def decide(self, state, history, candidates, images, movement, loop, episode, step, force_move=False):
         ordered = sorted(candidates, key=int)
-        payload = {'instruction': state['instruction'], 'task_state': state, 'history': history,
+        payload = {'instruction': state['instruction'], 'global_goal': state['global_goal'], 'navigation_stages': state['navigation_stages'], 'navigation_state': state, 'history': history,
                    'relative_movements': movement, 'candidates': [dict(id=x, **candidates[x]) for x in ordered],
                    'image_mapping': [{'image': i + 1, 'waypoint': x} for i, x in enumerate(ordered)],
                    'loop_evidence': loop, 'force_move': force_move}
@@ -181,8 +189,8 @@ class JointNavigator:
 
     def confirm(self, state, history, candidates, images, episode, step):
         ordered = sorted(candidates, key=int)
-        payload = {'instruction': state['instruction'], 'final_stop_requirement': state['final_stop_requirement'],
-                   'task_state': state, 'history': history,
+        payload = {'instruction': state['instruction'], 'global_goal': state['global_goal'],
+                   'navigation_stages': state['navigation_stages'], 'navigation_state': state,
                    'image_mapping': [{'image': i + 1, 'waypoint': x} for i, x in enumerate(ordered)]}
         def validate(value):
             if type(value.get('confirm_stop')) is not bool or not isinstance(value.get('reason'), str) or not value['reason'].strip():
