@@ -32,8 +32,11 @@ def parse_instruction(instruction, value):
     ambiguities = value.get('ambiguities')
     if not isinstance(goal, dict) or not isinstance(stages, list) or not stages:
         raise ValueError('global goal and navigation stages are required')
+    visual_goal = value.get('visual_goal')
     destination, visual_target, completion = (goal.get('destination'), goal.get('visual_target'),
                                                goal.get('completion_condition'))
+    if not isinstance(visual_goal, str) or not visual_goal.strip():
+        raise ValueError('visual_goal is required')
     if not all(isinstance(item, str) and item.strip() for item in (destination, completion)):
         raise ValueError('global destination and completion condition are required')
     if not isinstance(visual_target, list) or not all(isinstance(item, str) and item.strip() for item in visual_target):
@@ -54,6 +57,7 @@ def parse_instruction(instruction, value):
                                   status='pending', evidence=None))
     parsed_stages.sort(key=lambda item: item['id'])
     return {'instruction': instruction,
+            'visual_goal': visual_goal,
             'global_goal': {'destination': destination, 'visual_target': visual_target,
                             'completion_condition': completion},
             'navigation_stages': parsed_stages, 'ambiguities': ambiguities}
@@ -111,6 +115,7 @@ def response_schema(phase, payload):
     string, boolean = {'type': 'string'}, {'type': 'boolean'}
     if phase == 'initialize':
         schema = object_schema({
+            'visual_goal': string,
             'global_goal': object_schema({
                 'destination': string, 'visual_target': {'type': 'array', 'items': string},
                 'completion_condition': string}),
@@ -135,6 +140,9 @@ def response_schema(phase, payload):
         schema = move if force_move else {'anyOf': [move, stop]}
     elif phase == 'confirm':
         schema = object_schema({'confirm_stop': boolean, 'reason': string})
+    elif phase == 'goal_verification':
+        schema = object_schema({'status': {'type': 'string', 'enum': ['DONE', 'NOT_DONE']},
+                                'evidence': string})
     else:
         raise ValueError('unknown joint phase')
     return {'type': 'json_schema', 'json_schema': {
@@ -187,17 +195,22 @@ class JointNavigator:
                             lambda result: validate_decision(result, state, candidates, force_move), episode, step,
                             prompt_key='decision_loop' if loop is not None else 'decision')
 
-    def confirm(self, state, history, candidates, images, episode, step):
+    def verify_goal(self, state, candidates, images, episode, step):
         ordered = sorted(candidates, key=int)
-        payload = {'instruction': state['instruction'], 'global_goal': state['global_goal'],
-                   'navigation_stages': state['navigation_stages'], 'navigation_state': state, 'history': history,
-                   'image_mapping': [{'image': i + 1, 'waypoint': x} for i, x in enumerate(ordered)]}
+        payload = {
+            'visual_goal': state['visual_goal'],
+            'image_mapping': [{'image': i + 1, 'waypoint': x} for i, x in enumerate(ordered)]
+        }
+
         def validate(value):
-            if type(value.get('confirm_stop')) is not bool or not isinstance(value.get('reason'), str) or not value['reason'].strip():
-                raise ValueError('invalid stop confirmation')
+            if value.get('status') not in ('DONE', 'NOT_DONE'):
+                raise ValueError('status must be DONE or NOT_DONE')
+            if not isinstance(value.get('evidence'), str) or not value['evidence'].strip():
+                raise ValueError('verification evidence is required')
             return value
-        return self.request('confirm', payload, [images[x] for x in ordered], validate, episode, step,
-                            max_attempts=1)
+
+        return self.request('goal_verification', payload, [images[x] for x in ordered],
+                            validate, episode, step, max_attempts=1)
 
     def decide_with_stop(self, state, history, candidates, images, movement, loop, episode, step,
                          set_stage):
@@ -206,25 +219,40 @@ class JointNavigator:
         state, changes = apply_updates(state, decision['progress_updates'])
         self.event_log(dict(episode_id=str(episode), step=step, phase='decision_result',
                             decision=decision, changes=changes))
-        if not decision['stop_requested']:
+
+        # Only uncertainty about the final stage (or an explicit stop request)
+        # triggers the independent final-goal verifier. Intermediate-stage
+        # uncertainty remains part of ordinary navigation progress tracking.
+        final_stage = max(state['navigation_stages'], key=lambda item: item['id'])
+        verify_required = final_stage['status'] in ('uncertain', 'done') or decision['stop_requested']
+        if not verify_required:
             return state, decision, changes, False
-        if step >= 6:
+
+        set_stage('joint_goal_verification')
+        verification = self.verify_goal(state, candidates, images, episode, step)
+        self.event_log(dict(episode_id=str(episode), step=step, phase='goal_verification_result',
+                            result=verification, visual_goal=state['visual_goal']))
+        if verification['status'] == 'DONE':
             self.event_log(dict(episode_id=str(episode), step=step, phase='stop_result',
-                                accepted=True, reason='step_threshold'))
+                                accepted=True, reason='goal_verified'))
             return state, decision, changes, True
-        set_stage('joint_stop_confirm')
-        confirmation = self.confirm(state, history, candidates, images, episode, step)
-        self.event_log(dict(episode_id=str(episode), step=step, phase='stop_confirmation',
-                            result=confirmation))
-        if confirmation['confirm_stop']:
+
+        if not decision['stop_requested']:
+            # Verification used the current panorama without moving. If the
+            # goal is not yet reached, execute the waypoint chosen by the
+            # ordinary decision from this same observation.
             self.event_log(dict(episode_id=str(episode), step=step, phase='stop_result',
-                                accepted=True, reason='confirmed'))
-            return state, decision, changes, True
-        set_stage('joint_decision_after_stop_rejection')
-        decision = self.decide(state, history, candidates, images, movement, loop, episode, step,
-                               force_move=True)
+                                accepted=False, reason='goal_not_yet_reached'))
+            return state, decision, changes, False
+
+        # The decision requested a stop but independent visual verification
+        # rejected it. Obtain a fresh movement decision; never execute a null waypoint.
+        set_stage('joint_decision_after_goal_rejection')
+        decision = self.decide(state, history, candidates, images, movement, loop,
+                               episode, step, force_move=True)
         state, more_changes = apply_updates(state, decision['progress_updates'])
         changes += more_changes
         self.event_log(dict(episode_id=str(episode), step=step, phase='decision_result',
-                            decision=decision, changes=more_changes, after_stop_rejection=True))
+                            decision=decision, changes=more_changes,
+                            after_goal_verification_rejection=True))
         return state, decision, changes, False
