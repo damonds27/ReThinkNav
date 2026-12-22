@@ -283,6 +283,13 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
         for angle_idx in range(len(angles)):
             angle = angles[angle_idx]
             angle_deg = np.rad2deg(angle)
+            # Correct float32 predictor noise at the existing right-closed bins.
+            # Include endpoint noise without wrapping other out-of-range inputs.
+            boundary_tolerance_deg = 1e-4
+            if -boundary_tolerance_deg <= angle_deg <= 360.0 + boundary_tolerance_deg:
+                boundary_deg = round(angle_deg / 30.0) * 30.0
+                if abs(angle_deg - boundary_deg) <= boundary_tolerance_deg:
+                    angle_deg = boundary_deg
             if 0 < angle_deg <= 30:
                 waypoint_images['1'] = image_dict['1']
                 waypoint_distances['1'] = batch_distance[angle_idx]
