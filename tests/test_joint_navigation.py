@@ -3,6 +3,8 @@ import importlib.util
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
+import httpx
 
 path = Path(__file__).resolve().parents[1] / 'vlnce_baselines/common/navigator/joint.py'
 spec = importlib.util.spec_from_file_location('joint', path)
@@ -29,6 +31,18 @@ class FakeClient:
 
 
 class JointTests(unittest.TestCase):
+    def test_initialization_timeout_preserves_instruction(self):
+        events = []
+        nav = joint.JointNavigator(FakeClient([]), events.append, {'initialize': 'prompt'})
+        error = joint.APITimeoutError(request=httpx.Request('POST', 'http://localhost'))
+        with patch.object(nav, 'request', side_effect=error):
+            state = nav.initialize(self.instruction, 586)
+        self.assertEqual(state['instruction'], self.instruction)
+        self.assertEqual(state['visual_goal'], self.instruction)
+        self.assertEqual(state['navigation_stages'][0]['status'], 'pending')
+        self.assertTrue(state['initialization_timeout_recovery'])
+        self.assertEqual(events[0]['state'], state)
+
     def setUp(self):
         self.instruction = 'Leave the sauna, enter the pool room, and stop near the lounge chairs.'
         self.parsed = {

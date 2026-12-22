@@ -29,6 +29,25 @@ resume = load_module("rethink_resume", "vlnce_baselines/common/episode_resume.py
 
 
 class APIRecoveryTests(unittest.TestCase):
+    def test_configurable_request_timeout(self):
+        with patch.dict(api.os.environ, {}, clear=True):
+            self.assertEqual(api.request_timeout_seconds(), 60.0)
+        with patch.dict(api.os.environ, {"VLN_REQUEST_TIMEOUT_SECONDS": "180"}):
+            client = api.llmClient("qwen3.8:27b")
+            try:
+                self.assertEqual(client.request_timeout_seconds, 180.0)
+                self.assertEqual(api.request_timeout_seconds(), 180.0)
+                client.client.close()
+                client.client = MagicMock()
+                client._completion_with_backoff()
+                client.client.with_options.assert_called_once_with(timeout=180.0, max_retries=0)
+            finally:
+                client.client.close()
+        for value in ("", "abc", "0", "-1", "nan", "inf", "-inf"):
+            with self.subTest(value=value), patch.dict(api.os.environ, {"VLN_REQUEST_TIMEOUT_SECONDS": value}):
+                with self.assertRaisesRegex(ValueError, "VLN_REQUEST_TIMEOUT_SECONDS.*finite positive"):
+                    api.request_timeout_seconds()
+
     def test_server_errors_have_two_attempts_and_60_second_read_timeout(self):
         previous_wait = api.llmClient._completion_with_backoff.retry.wait
         api.llmClient._completion_with_backoff.retry.wait = lambda state: 0

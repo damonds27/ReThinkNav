@@ -383,7 +383,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
             raise ValueError("Joint mode does not support timeout fallback; failed episodes remain pending")
         fallback_seed = config.get("TIMEOUT_FALLBACK_SEED", 0)
         from vlnce_baselines.common.navigator.api import (
-            model_request_settings, REQUEST_TIMEOUT_SECONDS, MAX_REQUEST_ATTEMPTS,
+            model_request_settings, request_timeout_seconds, MAX_REQUEST_ATTEMPTS,
         )
         iterator_options = config.TASK_CONFIG.ENVIRONMENT.ITERATOR_OPTIONS
         manifest = {
@@ -416,7 +416,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 "thought_fusion": False, "maximum_steps": 20,
                 "completion_reformat": "one logical request if final field missing or invalid",
             },
-            "api": {"timeout_seconds_per_attempt": REQUEST_TIMEOUT_SECONDS,
+            "api": {"timeout_seconds_per_attempt": request_timeout_seconds(),
                     "maximum_attempts": MAX_REQUEST_ATTEMPTS, "sdk_retries": 0},
             "fallback": {"enabled": fallback_enabled, "seed": fallback_seed},
             "save_trajectories": bool(config.get("SAVE_TRAJECTORIES", False)),
@@ -986,7 +986,8 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                         "timestamp": time.time()
                     }
                     if joint_mode:
-                        result_record["provenance"] = {"navigation_mode": "joint", "run_timestamp": config.RUN_TIMESTAMP}
+                        result_record["provenance"] = {"navigation_mode": "joint", "run_timestamp": config.RUN_TIMESTAMP,
+                                                       "initialization_timeout_recovery": bool(joint_state.get('initialization_timeout_recovery', False))}
                     if fallback_enabled:
                         result_record["provenance"] = dict(
                             mode="think_timeout_fallback" if config.THINKING else "nothink_timeout_fallback", fallback_count=fallback_count,

@@ -3,6 +3,7 @@ import json
 import re
 import time
 from copy import deepcopy
+from openai import APITimeoutError
 
 
 class JointError(Exception):
@@ -182,8 +183,21 @@ class JointNavigator:
         raise JointError('{} output invalid after {} attempts'.format(phase, max_attempts))
 
     def initialize(self, instruction, episode):
-        return self.request('initialize', {'instruction': instruction}, None,
-                            lambda result: parse_instruction(instruction, result), episode, 0)
+        try:
+            return self.request('initialize', {'instruction': instruction}, None,
+                                lambda result: parse_instruction(instruction, result), episode, 0)
+        except APITimeoutError as error:
+            state = parse_instruction(instruction, {
+                'visual_goal': instruction,
+                'global_goal': {'destination': instruction, 'visual_target': [],
+                                'completion_condition': instruction},
+                'navigation_stages': [{'id': 0, 'objective': instruction, 'visual_cues': []}],
+                'ambiguities': ['Initialization timed out; original instruction has not been parsed.']})
+            state['initialization_timeout_recovery'] = True
+            self.event_log({'episode_id': str(episode), 'step': 0,
+                            'phase': 'initialization_timeout_recovery',
+                            'error_type': type(error).__name__, 'reason': str(error), 'state': state})
+            return state
 
     def decide(self, state, history, candidates, images, movement, loop, episode, step, force_move=False):
         ordered = sorted(candidates, key=int)
