@@ -278,6 +278,15 @@ These are view centers, not exact candidate turns. Only listed candidates are av
 Historical observation paths and descriptions are references in loop_evidence; they are not historical images available for fresh inspection. State explicitly when loop evidence is missing or incomplete and avoid claiming to have seen unavailable images.
 Return only JSON matching the decision schema. Include concise stage progress_updates, current_objective and reason. For a stop set stop_requested to true and next_waypoint to null. For a move set stop_requested to false and next_waypoint to a candidate ID string."""
 
+# Shared only by normal/loop decisions. Initialization and verifier stay unchanged.
+_JOINT_EXECUTION_FEEDBACK = """
+Before progress updates and the next action, assess last_action against the attached CURRENT RGB views. last_action.model_expectation is a prior MODEL PREDICTION. last_action.program_record contains recorded commands, execution status and measured poses. Your last_action_feedback is a MODEL VISUAL JUDGMENT, not an environment fact. Command distance and net displacement alone do not prove crossing a doorway, completing a stage or colliding. Historical image paths do not attach historical RGB.
+When last_action.availability is available, return last_action_feedback with its exact execution_id, assessment supported / contradicted / unknown, and one short evidence sentence grounded in current RGB. Use unknown when the expectation or visual evidence is insufficient. When unavailable, unknown or the first observation, return null. Check only this associated latest action, never substitute an earlier history record. Feedback does not automatically change stages. Use the existing progress_updates rules separately, revising progress only when evidence warrants it, including during loops.
+For a movement return next_action_expectation as one short, visually checkable sentence predicting what the NEXT observation may support after this selected move. Do not state the prediction as an observed fact. Use null if no reliable prediction is possible. For stopping use null. Return both new fields with the existing decision fields.
+"""
+JOINT_DECISION += _JOINT_EXECUTION_FEEDBACK
+JOINT_LOOP_DECISION += _JOINT_EXECUTION_FEEDBACK
+
 JOINT_GOAL_VERIFICATION = """You are an independent visual goal-arrival verifier for an indoor navigation robot.
 Determine whether the robot's CURRENT LOCATION is already at or sufficiently near the final destination described by visual_goal. Use only visual_goal and the attached current panoramic directional views.
 The attached images collectively show the robot's surroundings in different directions at its current location. Use image_mapping to understand their directions. The target may appear anywhere in the panorama: left, right, behind, or obliquely. It does NOT need to be directly ahead, centered, or dominant in the image. Do not ask the robot to turn toward it just to make it face the camera.

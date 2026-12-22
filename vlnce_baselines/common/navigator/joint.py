@@ -1,5 +1,7 @@
 """Structured joint navigation decisions, with no Habitat dependency."""
 import json
+import math
+import uuid
 import re
 import time
 from copy import deepcopy
@@ -87,6 +89,156 @@ def validate_decision(value, state, candidates, force_move=False):
     return value
 
 
+def normalize_feedback(value, last_action):
+    """Supplemental model claims never weaken core decision validation."""
+    value = deepcopy(value)
+    warnings = []
+    expectation = value.get('next_action_expectation')
+    if ('next_action_expectation' not in value or
+            (expectation is not None and not (isinstance(expectation, str)
+             and expectation.strip() and len(expectation) <= 400))):
+        expectation = None
+        warnings.append('missing_or_invalid_next_action_expectation')
+    if value['stop_requested']:
+        expectation = None
+    value['next_action_expectation'] = expectation
+    feedback = value.get('last_action_feedback')
+    available = last_action and last_action.get('availability') == 'available'
+    valid = (isinstance(feedback, dict)
+             and set(feedback) == {'execution_id', 'assessment', 'evidence'}
+             and feedback.get('assessment') in ('supported', 'contradicted', 'unknown')
+             and isinstance(feedback.get('evidence'), str)
+             and bool(feedback['evidence'].strip()) and len(feedback['evidence']) <= 600
+             and available and feedback.get('execution_id') == last_action['execution_id'])
+    if not valid and not ('last_action_feedback' in value and feedback is None and not available):
+        warnings.append('missing_invalid_or_unassociated_last_action_feedback')
+        feedback = ({'execution_id': last_action['execution_id'], 'assessment': 'unknown',
+                     'evidence': 'Model feedback missing, invalid or unassociated.'}
+                    if available else None)
+    # A missing expectation cannot receive a positive/negative visual verdict.
+    if available and last_action.get('model_expectation') is None and feedback is not None:
+        feedback = dict(feedback, assessment='unknown', evidence='No valid prior model expectation.')
+        warnings.append('prior_expectation_unavailable')
+    value['last_action_feedback'] = deepcopy(feedback)
+    return value, warnings
+
+
+class ExecutionFeedback:
+    """Episode-local association of one actual dispatch with its next observation.
+
+    Observation confirmations are separate events, keeping raw history append-only.
+    An attempt ID disambiguates an episode restarted at step zero in the same run.
+    """
+    def __init__(self, run_timestamp, episode, event_log):
+        self.run_timestamp, self.episode = run_timestamp, str(episode)
+        self.attempt_id = uuid.uuid4().hex
+        self.event_log = event_log
+        self.observation_id = None
+        self.observation_step = None
+        self.confirmed_execution_id = None
+        self.dispatched_steps = set()
+        self.latest_execution_id = None
+
+    def observe(self, episode, step):
+        # Call only after RGB acquisition/preparation succeeds for this episode.
+        if str(episode) != self.episode:
+            self.observation_id, self.observation_step = None, None
+            self.confirmed_execution_id = None
+            return
+        self.observation_id = '{}:{}:{}:obs:{}'.format(
+            self.run_timestamp, self.episode, self.attempt_id, step)
+        self.observation_step = step
+        self.confirmed_execution_id = (self.latest_execution_id
+                                       if step > 0 and step - 1 in self.dispatched_steps
+                                       else None)
+        self.event_log(dict(episode_id=self.episode, step=step, phase='observation_acquired',
+                            episode_attempt_id=self.attempt_id, observation_id=self.observation_id,
+                            previous_execution_id=self.confirmed_execution_id))
+
+    def context(self, history, step):
+        unknown = lambda reason: {'availability': 'unknown', 'reason': reason}
+        if self.observation_id is None or self.observation_step != step:
+            return unknown('current_observation_unconfirmed')
+        if step == 0:
+            return {'availability': 'none', 'reason': 'first_observation'}
+        if not history or len(history) != step:
+            return unknown('execution_records_missing_duplicate_or_discontinuous')
+        if (any(not isinstance(r, dict) or type(r.get('step')) is not int for r in history)
+                or [r['step'] for r in history] != list(range(step))):
+            return unknown('execution_records_missing_duplicate_or_discontinuous')
+        record = history[-1]
+        if (record.get('execution_id') != self.confirmed_execution_id
+                or record.get('execution_id') is None
+                or record.get('episode_attempt_id') != self.attempt_id
+                or record.get('run_timestamp') != self.run_timestamp
+                or record.get('episode_id') != self.episode
+                or record.get('observation_id') != '{}:{}:{}:obs:{}'.format(
+                    self.run_timestamp, self.episode, self.attempt_id, step - 1)
+                or not isinstance(record.get('action'), dict)
+                or record.get('execution_status') != 'environment_step_returned'):
+            return unknown('latest_execution_not_reliably_associated')
+        result = dict(availability='available', execution_id=record['execution_id'],
+                      source_observation_id=record['observation_id'],
+                      current_observation_id=self.observation_id,
+                      model_expectation=record.get('model_expectation'),
+                      program_record={key: deepcopy(record.get(key)) for key in (
+                          'step', 'selected_waypoint', 'action', 'execution_status',
+                          'position_before', 'position_after', 'heading_before', 'heading_after',
+                          'collision')})
+        result['program_record']['net_displacement_m'] = None
+        result['program_record']['heading_change_rad'] = None
+        try:
+            before, after = record['position_before'], record['position_after']
+            if len(before) == len(after) == 3 and all(math.isfinite(float(x)) for x in [*before, *after]):
+                result['program_record']['net_displacement_m'] = math.sqrt(
+                    sum((float(a) - float(b)) ** 2 for a, b in zip(after, before)))
+            a, b = float(record['heading_after']), float(record['heading_before'])
+            if math.isfinite(a) and math.isfinite(b):
+                result['program_record']['heading_change_rad'] = (a - b + math.pi) % (2 * math.pi) - math.pi
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+        return result
+
+    def execute(self, envs, actions, record, expectation, history):
+        step = record['step']
+        if self.observation_step != step or self.observation_id is None or step in self.dispatched_steps:
+            raise JointError('Unconfirmed or already dispatched joint observation')
+        self.dispatched_steps.add(step)
+        self.latest_execution_id = None
+        record = deepcopy(record)
+        record.update(run_timestamp=self.run_timestamp, episode_attempt_id=self.attempt_id,
+                      execution_id='{}:action'.format(self.observation_id),
+                      observation_id=self.observation_id, model_expectation=expectation,
+                      action=deepcopy(actions[0]))
+        try:
+            outputs = envs.step(actions)
+        except Exception as error:
+            try:
+                self.event_log(dict(episode_id=self.episode, step=step, phase='execution_error',
+                                    record=record, execution_status='unknown', error_type=type(error).__name__))
+            except Exception:
+                pass  # Preserve the original environment exception even if logging fails.
+            raise
+        record.update(execution_status='environment_step_returned', position_after=None,
+                      heading_after=None)
+        try:
+            after = envs.call_at(0, 'get_agent_info', {})
+            record.update(position_after=deepcopy(after.get('position')),
+                          heading_after=deepcopy(after.get('heading')))
+        except Exception as error:
+            history.append(record)
+            try:
+                self.event_log(dict(episode_id=self.episode, step=step, phase='execution',
+                                    record=deepcopy(record), pose_error=type(error).__name__))
+            except Exception:
+                pass  # Preserve the original pose exception even if logging fails.
+            raise
+        history.append(record)
+        self.latest_execution_id = record['execution_id']
+        self.event_log(dict(episode_id=self.episode, step=step, phase='execution', record=deepcopy(record)))
+        return outputs
+
+
 def apply_updates(state, updates):
     updated = deepcopy(state)
     by_id = {stage['id']: stage for stage in updated['navigation_stages']}
@@ -133,7 +285,12 @@ def response_schema(phase, payload):
                 'stage_id': {'type': 'integer', 'enum': ids},
                 'status': {'type': 'string', 'enum': ['pending', 'uncertain', 'done']},
                 'evidence': string})},
-            'current_objective': string, 'reason': string}
+            'current_objective': string, 'reason': string,
+            'next_action_expectation': {'type': ['string', 'null']},
+            'last_action_feedback': {'anyOf': [{'type': 'null'}, object_schema({
+                'execution_id': string,
+                'assessment': {'type': 'string', 'enum': ['supported', 'contradicted', 'unknown']},
+                'evidence': string})]}}
         move = object_schema(dict(common, next_waypoint={'type': 'string', 'enum': waypoints},
                                   stop_requested={'type': 'boolean', 'enum': [False]}))
         stop = object_schema(dict(common, next_waypoint={'type': 'null'},
@@ -163,6 +320,8 @@ class JointNavigator:
             event = {'episode_id': str(episode), 'step': step, 'phase': phase, 'format_attempt': attempt}
             if phase == 'decision':
                 event['prompt'] = prompt_key or phase
+                event['observation_id'] = payload.get('current_observation_id')
+                event['last_action'] = deepcopy(payload.get('last_action'))
             try:
                 response = self.client.gpt_infer(self.prompts[prompt_key or phase], json.dumps(payload, ensure_ascii=False), images=images,
                                                  response_format=response_schema(phase, payload))
@@ -199,14 +358,23 @@ class JointNavigator:
                             'error_type': type(error).__name__, 'reason': str(error), 'state': state})
             return state
 
-    def decide(self, state, history, candidates, images, movement, loop, episode, step, force_move=False):
+    def decide(self, state, history, candidates, images, movement, loop, episode, step, force_move=False, last_action=None, observation_id=None):
         ordered = sorted(candidates, key=int)
         payload = {'instruction': state['instruction'], 'global_goal': state['global_goal'], 'navigation_stages': state['navigation_stages'], 'navigation_state': state, 'history': history,
                    'relative_movements': movement, 'candidates': [dict(id=x, **candidates[x]) for x in ordered],
                    'image_mapping': [{'image': i + 1, 'waypoint': x} for i, x in enumerate(ordered)],
-                   'loop_evidence': loop, 'force_move': force_move}
+                   'loop_evidence': loop, 'force_move': force_move,
+                   'current_observation_id': observation_id, 'last_action': deepcopy(last_action)}
+        def validate(result):
+            validate_decision(result, state, candidates, force_move)
+            normalized, warnings = normalize_feedback(result, last_action)
+            if warnings:
+                self.event_log(dict(episode_id=str(episode), step=step, phase='feedback_validation',
+                                    observation_id=observation_id, warnings=warnings))
+            return normalized
+
         return self.request('decision', payload, [images[x] for x in ordered],
-                            lambda result: validate_decision(result, state, candidates, force_move), episode, step,
+                            validate, episode, step,
                             prompt_key='decision_loop' if loop is not None else 'decision')
 
     def verify_goal(self, state, candidates, images, episode, step):
@@ -227,9 +395,10 @@ class JointNavigator:
                             validate, episode, step, max_attempts=1)
 
     def decide_with_stop(self, state, history, candidates, images, movement, loop, episode, step,
-                         set_stage):
+                         set_stage, last_action=None, observation_id=None):
         set_stage('joint_decision')
-        decision = self.decide(state, history, candidates, images, movement, loop, episode, step)
+        decision = self.decide(state, history, candidates, images, movement, loop, episode, step,
+                               last_action=last_action, observation_id=observation_id)
         state, changes = apply_updates(state, decision['progress_updates'])
         self.event_log(dict(episode_id=str(episode), step=step, phase='decision_result',
                             decision=decision, changes=changes))
@@ -263,7 +432,8 @@ class JointNavigator:
         # rejected it. Obtain a fresh movement decision; never execute a null waypoint.
         set_stage('joint_decision_after_goal_rejection')
         decision = self.decide(state, history, candidates, images, movement, loop,
-                               episode, step, force_move=True)
+                               episode, step, force_move=True,
+                               last_action=last_action, observation_id=observation_id)
         state, more_changes = apply_updates(state, decision['progress_updates'])
         changes += more_changes
         self.event_log(dict(episode_id=str(episode), step=step, phase='decision_result',

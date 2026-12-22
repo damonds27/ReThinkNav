@@ -28,7 +28,7 @@ from vlnce_baselines.common.episode_resume import (
     write_experiment_manifest,
 )
 from vlnce_baselines.common.timeout_fallback import episode_rng, choose_waypoint, append_timeout_history
-from vlnce_baselines.common.navigator.joint import JointNavigator, JointError, loop_evidence
+from vlnce_baselines.common.navigator.joint import JointNavigator, JointError, loop_evidence, ExecutionFeedback
 from vlnce_baselines.common.navigator.prompts import (JOINT_PARSE, JOINT_DECISION, JOINT_LOOP_DECISION,
                                                       JOINT_GOAL_VERIFICATION)
 from habitat_baselines.common.base_il_trainer import BaseILTrainer
@@ -587,6 +587,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
 
         joint_state = None
         joint_history = []
+        joint_execution_feedback = None
         def joint_event(event):
             event.update(run_timestamp=config.RUN_TIMESTAMP, timestamp=time.time())
             with open(os.path.join(config.ARTIFACT_DIR, "joint_events.jsonl"), "a", encoding="utf-8") as stream:
@@ -695,6 +696,8 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                 if joint_mode:
                     if joint_state is None:
                         api_stage = "joint_initialize"
+                        joint_execution_feedback = ExecutionFeedback(config.RUN_TIMESTAMP, ep, joint_event)
+                        joint_execution_feedback.observe(ep, current_step)
                         joint_state = joint_navigator.initialize(instruction, ep)
                         joint_event(dict(episode_id=str(ep), step=current_step, phase="task_state_initialized", state=joint_state))
                 else:
@@ -773,7 +776,9 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                             api_stage = stage
                         joint_state, decision, changes, stop_flag = joint_navigator.decide_with_stop(
                             joint_state, joint_history, candidates, viewpoint_images, movements,
-                            evidence, ep, current_step, set_joint_stage)
+                            evidence, ep, current_step, set_joint_stage,
+                            last_action=joint_execution_feedback.context(joint_history, current_step),
+                            observation_id=joint_execution_feedback.observation_id)
                         if not stop_flag:
                             next_vp, thought = str(decision["next_waypoint"]), decision["reason"]
                             position_history[-1].update(score=None, pred_vp=next_vp)
@@ -882,7 +887,16 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                         }
                     }]
                     nav_logger.info(f"The final env action: {env_actions}")
-                    outputs = envs.step(env_actions)                 
+                    if joint_mode:
+                        record = dict(episode_id=str(ep), step=current_step, selected_waypoint=next_vp,
+                                      decision_reason=thought, position_before=current_position,
+                                      heading_before=current_heading,
+                                      observation_ref=os.path.join(config.ARTIFACT_DIR, "images", str(ep), str(current_step)),
+                                      collision=None, state_updates=changes)
+                        outputs = joint_execution_feedback.execute(
+                            envs, env_actions, record, decision['next_action_expectation'], joint_history)
+                    else:
+                        outputs = envs.step(env_actions)
                     curr_observe = observe_dict[next_vp]
                     nav_logger.info("========== save history ==========")
                     if fallback_event is not None:
@@ -891,15 +905,7 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                         nav_history = append_timeout_history(nav_history, current_step, next_vp,
                                                              curr_observe, random_move=True)
                     elif joint_mode:
-                        after = envs.call_at(0, "get_agent_info", {})
-                        record = dict(episode_id=str(ep), step=current_step, selected_waypoint=next_vp,
-                                      decision_reason=thought, position_before=current_position,
-                                      heading_before=current_heading, position_after=after.get("position"),
-                                      heading_after=after.get("heading"), action=env_actions[0],
-                                      observation_ref=os.path.join(config.ARTIFACT_DIR, "images", str(ep), str(current_step)),
-                                      execution_status="environment_step_returned", collision=None, state_updates=changes)
-                        joint_history.append(record)
-                        joint_event(dict(episode_id=str(ep), step=current_step, phase="execution", record=record))
+                        pass  # Actual execution was recorded together with its final decision above.
                     else:
                         api_stage = "save_history"
                         api_started_at = time.perf_counter()
@@ -922,6 +928,8 @@ class BaseVLNCETrainerLLM(BaseILTrainer):
                     observations, _, dones, infos = [list(x) for x in zip(*outputs)]
                     current_step += 1
                     instruction, images_list = self.generate_input(observations[-1],current_step, envs.current_episodes()[0].episode_id)
+                    if joint_mode:
+                        joint_execution_feedback.observe(envs.current_episodes()[0].episode_id, current_step)
                     error_number = 0 
 
                     if current_step == max_step_length:
