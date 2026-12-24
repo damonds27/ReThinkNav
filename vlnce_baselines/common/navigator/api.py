@@ -4,12 +4,27 @@ from urllib.parse import urlparse
 import base64
 from io import BytesIO
 import time
+import math
+import os
 from tenacity import retry, wait_random_exponential, stop_after_attempt
 
 
 
 REQUEST_TIMEOUT_SECONDS = 60.0
 MAX_REQUEST_ATTEMPTS = 2
+
+
+def request_timeout_seconds():
+    value = os.environ.get("VLN_REQUEST_TIMEOUT_SECONDS")
+    if value is None:
+        return REQUEST_TIMEOUT_SECONDS
+    try:
+        timeout = float(value)
+    except ValueError:
+        raise ValueError("VLN_REQUEST_TIMEOUT_SECONDS must be a finite positive number") from None
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("VLN_REQUEST_TIMEOUT_SECONDS must be a finite positive number")
+    return timeout
 
 
 def model_request_settings(model, thinking):
@@ -24,6 +39,7 @@ class llmClient:
         if thinking and model_type != "qwen3.8:27b":
             raise ValueError("Thinking mode is currently supported only for qwen3.8:27b")
         self.thinking = thinking
+        self.request_timeout_seconds = request_timeout_seconds()
         # Per-request telemetry; populated by gpt_infer().
         self.request_stats = []
         self.last_request_elapsed_seconds = None
@@ -85,7 +101,7 @@ class llmClient:
     def _completion_with_backoff(self, **kwargs):
         self.last_attempt_count += 1
         # Disable SDK retries so Tenacity alone controls the attempt budget.
-        return self.client.with_options(timeout=REQUEST_TIMEOUT_SECONDS, max_retries=0).chat.completions.create(**kwargs)
+        return self.client.with_options(timeout=self.request_timeout_seconds, max_retries=0).chat.completions.create(**kwargs)
 
     @staticmethod
     def _encode_image(image):

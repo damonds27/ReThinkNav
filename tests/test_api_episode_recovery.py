@@ -29,6 +29,25 @@ resume = load_module("rethink_resume", "vlnce_baselines/common/episode_resume.py
 
 
 class APIRecoveryTests(unittest.TestCase):
+    def test_configurable_request_timeout(self):
+        with patch.dict(api.os.environ, {}, clear=True):
+            self.assertEqual(api.request_timeout_seconds(), 60.0)
+        with patch.dict(api.os.environ, {"VLN_REQUEST_TIMEOUT_SECONDS": "180"}):
+            client = api.llmClient("qwen3.8:27b")
+            try:
+                self.assertEqual(client.request_timeout_seconds, 180.0)
+                self.assertEqual(api.request_timeout_seconds(), 180.0)
+                client.client.close()
+                client.client = MagicMock()
+                client._completion_with_backoff()
+                client.client.with_options.assert_called_once_with(timeout=180.0, max_retries=0)
+            finally:
+                client.client.close()
+        for value in ("", "abc", "0", "-1", "nan", "inf", "-inf"):
+            with self.subTest(value=value), patch.dict(api.os.environ, {"VLN_REQUEST_TIMEOUT_SECONDS": value}):
+                with self.assertRaisesRegex(ValueError, "VLN_REQUEST_TIMEOUT_SECONDS.*finite positive"):
+                    api.request_timeout_seconds()
+
     def test_server_errors_have_two_attempts_and_60_second_read_timeout(self):
         previous_wait = api.llmClient._completion_with_backoff.retry.wait
         api.llmClient._completion_with_backoff.retry.wait = lambda state: 0
@@ -57,6 +76,44 @@ class APIRecoveryTests(unittest.TestCase):
                     client.client.close()
         finally:
             api.llmClient._completion_with_backoff.retry.wait = previous_wait
+
+    def test_180_second_timeout_retries_twice_and_manifest_uses_effective_value(self):
+        calls = []
+
+        def handler(request):
+            calls.append(request)
+            raise httpx.ReadTimeout("test timeout", request=request)
+
+        with patch.dict(api.os.environ, {"VLN_REQUEST_TIMEOUT_SECONDS": "180"}), \
+             patch.object(api.llmClient._completion_with_backoff.retry, "wait", return_value=0):
+            client = api.llmClient("qwen3.8:27b", thinking=True)
+            client.client.close()
+            client.client = openai.OpenAI(
+                api_key="test", base_url="http://127.0.0.1:11434/v1/",
+                http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+            )
+            try:
+                with self.assertRaises(openai.APITimeoutError):
+                    client.gpt_infer("system", "user")
+                self.assertEqual(client.last_attempt_count, 2)
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(all(req.extensions["timeout"]["read"] == 180 for req in calls))
+                tree = ast.parse((ROOT / "vlnce_baselines/common/base_il_trainer_llm.py").read_text())
+                api_manifest = next(node for node in ast.walk(tree)
+                                    if isinstance(node, ast.Dict) and any(
+                                        isinstance(key, ast.Constant) and key.value == "timeout_seconds_per_attempt"
+                                        for key in node.keys))
+                expression = ast.Expression(body=api_manifest)
+                metadata = eval(compile(ast.fix_missing_locations(expression), "manifest", "eval"), {
+                    "request_timeout_seconds": api.request_timeout_seconds,
+                    "MAX_REQUEST_ATTEMPTS": api.MAX_REQUEST_ATTEMPTS,
+                })
+                self.assertEqual(metadata, {
+                    "timeout_seconds_per_attempt": 180.0,
+                    "maximum_attempts": 2, "sdk_retries": 0,
+                })
+            finally:
+                client.client.close()
 
     def test_local_service_requires_confirmed_connection_failure(self):
         client = api.llmClient("qwen3.8:27b")
